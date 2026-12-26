@@ -30,6 +30,13 @@ the ping, manual-summary, slash-command, and auto-summary cogs. It also holds sh
 use: the NotebookLM client, settings, per-video coordinator, and Discord send
 rate limiter.
 
+Each bot serves one server, set by `discord.guild_id`. `Bot.setup_hook` registers the
+commands only there and clears global commands from earlier versions; startup stops
+if the server cannot be reached. `ServerCommandTree` refuses commands from anywhere
+else. When ready, the bot leaves other servers, unless it is not a member of the
+configured one. Discord enforces the Manage Server default on management commands,
+and admins can override it under Integrations.
+
 ## Request workflows
 
 ### Manual requests
@@ -175,10 +182,18 @@ fallback where the bot lacks **Embed Links**. An embed holds up to 4,096
 characters of details; longer topics are split and labelled `Part 1/2`.
 Automatic summaries and `/detail` without a topic index post one overview card
 with the video title and topic count, and put the details in a thread under it when there is more
-than one part. If the destination is itself a thread, or the bot cannot create
-threads, the details are posted in place without the overview. The overview's
+than one part. If the destination is itself a thread, or a channel type without
+threads, the details are posted in place without the overview. If the bot is not
+allowed to create or post in threads, delivery fails and is retried; details are
+never posted in the channel instead. The overview's
 message ID is saved before the thread is created, so retries continue in the same
 thread. Failure notices are always posted in the destination channel.
+
+`util/permissions.py` lists the required permissions. `Bot.on_ready` logs the
+state of the automatic-summary and log channels. The automatic worker checks its
+channel again on every poll and claims no jobs while a permission is missing; new
+videos are still queued. `/topics` and `/detail` check the invoking channel before
+saving a job.
 
 Automatic summary topic policies are global to the bot and stored as an
 effective-dated history. The first startup seeds the former built-in blacklist:

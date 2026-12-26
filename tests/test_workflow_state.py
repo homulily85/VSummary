@@ -896,16 +896,36 @@ async def test_auto_overview_without_embeds_omits_topic_names():
 
 
 @pytest.mark.asyncio
-async def test_auto_summary_without_thread_permission_stays_in_the_channel():
+async def test_auto_summary_is_not_posted_without_thread_permission():
     cog, job, _, _, _ = make_auto_delivery(TWO_TOPICS)
     channel, message, _ = make_text_channel(threads=False)
     cog.bot.get_channel = lambda _: channel
 
-    assert await cog._deliver_for_job(job)
+    assert not await cog._deliver_for_job(job)
 
-    titles = [call.kwargs["embed"].title for call in channel.send.await_args_list]
-    assert titles == ["1. Intro", "2. Outro"]
+    channel.send.assert_not_awaited()
     message.create_thread.assert_not_awaited()
+    assert job.status is JobStatus.READY_TO_DELIVER
+
+
+@pytest.mark.asyncio
+async def test_auto_jobs_wait_until_permissions_are_granted(caplog):
+    cog, job = make_youtube_fallback_job()
+    cog._claim_due_jobs = AsyncMock(return_value=[job])
+    cog._process_pending_video = AsyncMock()
+    blocked, _, _ = make_text_channel(threads=False)
+    cog.bot.get_channel = lambda _: blocked
+
+    await cog.process_due_videos()
+
+    cog._claim_due_jobs.assert_not_awaited()
+    assert "Create Public Threads, Send Messages in Threads" in caplog.text
+
+    allowed, _, _ = make_text_channel()
+    cog.bot.get_channel = lambda _: allowed
+    await cog.process_due_videos()
+
+    cog._process_pending_video.assert_awaited_once_with(job)
 
 
 @pytest.mark.asyncio
@@ -935,3 +955,17 @@ async def test_auto_text_saved_before_cards_is_delivered_unchanged():
 
     channel.send.assert_awaited_once_with("old second")
     message.create_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_jobs_do_not_use_a_channel_in_another_server(caplog):
+    cog, job = make_youtube_fallback_job()
+    cog.settings.discord_guild_id = 111
+    cog._claim_due_jobs = AsyncMock(return_value=[job])
+    channel, _, _ = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+
+    await cog.process_due_videos()
+
+    cog._claim_due_jobs.assert_not_awaited()
+    assert "not in the configured server" in caplog.text

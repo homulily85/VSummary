@@ -34,7 +34,8 @@ async def async_main(settings: Settings | None = None):
             environment and the default TOML file.
 
     Raises:
-        SystemExit: If settings, logging configuration, or Holodex setup fails.
+        SystemExit: If settings, logging configuration, or Holodex setup fails, or the
+            configured Discord server cannot be reached.
         pymongo.errors.PyMongoError: If MongoDB initialization fails.
         discord.LoginFailure: If Discord rejects the configured token.
         notebooklm.AuthError: If the stored NotebookLM session cannot authenticate.
@@ -46,6 +47,9 @@ async def async_main(settings: Settings | None = None):
         except SettingsError as exc:
             logger.error(str(exc))
             raise SystemExit(1) from exc
+    if settings.discord_guild_id is None:
+        logger.error("discord.guild_id is required in config.toml")
+        raise SystemExit(1)
     try:
         discord_log_handler = configure_logging(settings)
     except LoggingConfigurationError as exc:
@@ -85,7 +89,11 @@ async def async_main(settings: Settings | None = None):
         )
         services.push_async_callback(bot.close)
         logger.info("Bot is connecting...")
-        await bot.start(settings.discord_token)
+        try:
+            await bot.start(settings.discord_token)
+        except SettingsError as exc:
+            logger.error("Application startup aborted: %s", exc)
+            raise SystemExit(1) from exc
 
 
 def main():

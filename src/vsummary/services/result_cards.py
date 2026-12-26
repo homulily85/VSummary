@@ -9,6 +9,11 @@ from vsummary.model.channel import DetailHeading, SummaryJob
 from vsummary.model.video import Topic
 from vsummary.services.summary_jobs import LeaseLostError
 from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited, split_message
+from vsummary.util.permissions import (
+    MissingPermissionsError,
+    bot_permissions,
+    missing_permissions,
+)
 from vsummary.util.video import VIDEO_SOURCE_LABELS, VideoRef, build_video_url
 
 if TYPE_CHECKING:
@@ -114,19 +119,6 @@ def video_embed(
     return embed
 
 
-def _channel_allows(channel, *permissions: str) -> bool:
-    """Check cached permissions when available, otherwise let Discord decide."""
-    member = getattr(getattr(channel, "guild", None), "me", None)
-    if member is None:
-        return True
-    try:
-        granted = channel.permissions_for(member)
-    except discord.ClientException:
-        # A thread may be resolved even when its parent channel is missing from cache.
-        return True
-    return all(getattr(granted, permission) for permission in permissions)
-
-
 def _text_header(job: SummaryJob, title: str) -> str:
     """Format a bold title and the video link for plain-text messages."""
     url = video_url(job)
@@ -150,7 +142,8 @@ async def send_card(bot: "Bot", channel, embed: discord.Embed, text: str):
         discord.HTTPException: If Discord cannot send the message.
     """
     mentions = discord.AllowedMentions.none()
-    if _channel_allows(channel, "embed_links"):
+    permissions = bot_permissions(channel)
+    if permissions is None or permissions.embed_links:
         try:
             return await send_limited(
                 bot, channel.send, None, embed=embed, allowed_mentions=mentions
@@ -213,12 +206,13 @@ async def resolve_detail_destination(
         save: Ownership-checked persistence callback.
 
     Returns:
-        Thread for the details, or the original channel for a single card or where
-            threads are unavailable.
+        Thread for the details, or the original channel for a single card and for
+            destinations that do not support new threads.
 
     Raises:
         discord.HTTPException: If the overview or thread cannot be created.
         LeaseLostError: If another worker claimed the job after the overview was sent.
+        MissingPermissionsError: If the bot may not open a thread. Nothing is posted.
     """
     if len(job.detail_headings) < 2:
         return channel
@@ -230,9 +224,13 @@ async def resolve_detail_destination(
             return await bot.fetch_channel(job.thread_starter_id)
         except discord.NotFound:
             message = channel.get_partial_message(job.thread_starter_id)
-    elif isinstance(channel, discord.TextChannel) and _channel_allows(
-        channel, "create_public_threads", "send_messages_in_threads"
-    ):
+    elif isinstance(channel, discord.TextChannel):
+        if missing := missing_permissions(
+            channel, bot_permissions(channel), opens_thread=True
+        ):
+            raise MissingPermissionsError(
+                f"Missing Discord permissions: {', '.join(missing)}"
+            )
         message = await _send_overview(bot, channel, job)
         job.thread_starter_id = message.id
         if not await save(job):
@@ -243,12 +241,7 @@ async def resolve_detail_destination(
     name = video_title(job)
     while utf16_length(name) > _THREAD_NAME_LIMIT:
         name = name[:-1]
-    try:
-        return await message.create_thread(name=name)
-    except discord.Forbidden as exc:
-        if exc.code != 50013:  # Missing Permissions
-            raise
-        return channel
+    return await message.create_thread(name=name)
 
 
 async def _send_overview(bot: "Bot", channel, job: SummaryJob):

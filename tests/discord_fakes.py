@@ -23,8 +23,9 @@ def make_text_channel(*, threads=True, embeds=True):
     thread = SimpleNamespace(send=AsyncMock())
     message = SimpleNamespace(id=999, create_thread=AsyncMock(return_value=thread))
     channel = Mock(spec=discord.TextChannel)
-    channel.guild = SimpleNamespace(me=object())
+    channel.guild = SimpleNamespace(id=789, me=object())
     channel.permissions_for = lambda _: discord.Permissions(
+        view_channel=True,
         send_messages=True,
         embed_links=embeds,
         create_public_threads=threads,

@@ -5,6 +5,15 @@ and `/detail`, this covers the queued confirmation and immediate errors; the
 finished results, and notices for jobs that fail later, are posted publicly in the
 channel.
 
+If the bot lacks a permission it needs in the channel, `/topics` and `/detail`
+reply privately with the missing permissions and queue nothing. `/detail` without
+`topic_index` also needs **Create Public Threads** and **Send Messages in Threads**.
+
+Commands work only in the server set by `discord.guild_id`, not in direct messages.
+`/addchannel`, `/removechannel`, `/addignoredtopic`, `/removeignoredtopic`,
+`/deletecache`, and `/canceljob` require **Manage Server** by default. Admins can
+change who may use each command in **Server Settings → Integrations**.
+
 ## Manual summaries
 
 | Command | Parameters | Description |

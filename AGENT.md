@@ -223,6 +223,7 @@ locked virtual environment is used.
   external services start. Do not read environment or configuration files from
   cogs or utility modules; inject `RuntimeConfig` or `Settings` instead.
 - Required variables are `DISCORD_TOKEN`, `MONGODB_URI`, and `HOLODEX_API_KEY`.
+  `discord.guild_id` in `config.toml` is also required: each bot serves one server.
 - `config.example.toml` lists every operational option. Missing options and an
   absent default file use the centralized `RuntimeConfig` defaults; explicit
   missing files, unknown options, invalid types, and malformed TOML fail startup.
@@ -317,7 +318,13 @@ Key points an agent should know before touching `util/summarizer.py`:
 - `/topics`, `/detail` and automatic results are embeds built and sent by
   `services/result_cards.py`, which falls back to text without **Embed Links**. `SummaryJob.detail_headings`
   runs parallel to `delivery_chunks`; jobs without headings use the plain-text path.
-  Save `thread_starter_id` before creating a thread so retries reuse it.
+  Save `thread_starter_id` before creating a thread so retries reuse it. Never fall
+  back to posting details in the channel when thread permissions are missing.
+- Commands are synced to the configured server only, never globally. Commands that
+  change shared state need `@app_commands.default_permissions(manage_guild=True)`;
+  do not add in-code role checks, which would override admins' Integrations rules.
+- Required Discord permissions are defined in `util/permissions.py`. Update it and
+  `docs/installation.md` when a result needs a new permission.
 - Use `util/discord.py`'s `split_message` for Discord output. Every emitted
   chunk must be non-empty and at most 2,000 characters; keep boundary tests
   for long lines, punctuation, and exact-limit content.

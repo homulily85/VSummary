@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from importlib import metadata
@@ -7,9 +8,11 @@ from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, Mock
 
+import discord
 import httpx
 import pytest
 from bson import ObjectId
+from discord_fakes import make_text_channel
 from notebooklm import ChatError, SourceAddError
 from pymongo.errors import AutoReconnect, OperationFailure
 
@@ -28,7 +31,7 @@ from vsummary.model.channel import (
     SummaryJob,
 )
 from vsummary.model.video import Topic, VideoSummary
-from vsummary.settings import RuntimeConfig, Settings
+from vsummary.settings import RuntimeConfig, Settings, SettingsError
 from vsummary.util.holodex import (
     ChannelNotFoundError,
     HolodexChannel,
@@ -88,6 +91,8 @@ class FakeInteraction:
         self.followup = FakeFollowup()
         self.edited_views = []
         self.channel_id = 123
+        self.channel = Mock(spec=discord.TextChannel)
+        self.app_permissions = discord.Permissions.all()
         self.user = SimpleNamespace(id=456)
 
     async def edit_original_response(self, **kwargs):
@@ -2325,14 +2330,34 @@ async def test_notebooklm_error_in_manual_detail_releases_work_for_auto_summary(
     auto_summary.summary_service.summarize.assert_awaited_once()
 
 
+async def sample_command(interaction: discord.Interaction):
+    """Stand in for an application command."""
+
+
+def make_bot(**config):
+    return Bot(
+        notebook_client=object(),
+        settings=RuntimeConfig(**{"discord_guild_id": 789, **config}),
+        holodex=SimpleNamespace(aclose=AsyncMock()),
+    )
+
+
 @pytest.mark.asyncio
-async def test_bot_setup_loads_all_cogs_and_syncs_commands(monkeypatch):
-    holodex = SimpleNamespace(aclose=AsyncMock())
-    bot = Bot(notebook_client=object(), holodex=holodex)
-    assert bot.holodex is holodex
+async def test_bot_setup_loads_all_cogs_and_syncs_commands_to_one_server(monkeypatch):
+    bot = make_bot()
     loaded = []
     load_extension = AsyncMock(side_effect=lambda cog: loaded.append(cog))
-    sync = AsyncMock()
+    synced = []
+
+    async def sync(*, guild=None):
+        names = [command.name for command in bot.tree.get_commands(guild=guild)]
+        synced.append((guild and guild.id, names))
+
+    bot.tree.add_command(
+        discord.app_commands.Command(
+            name="sample", description="Sample", callback=sample_command
+        )
+    )
     monkeypatch.setattr(bot, "load_extension", load_extension)
     monkeypatch.setattr(bot.tree, "sync", sync)
 
@@ -2345,7 +2370,8 @@ async def test_bot_setup_loads_all_cogs_and_syncs_commands(monkeypatch):
         "vsummary.cogs.summarizer.summarizer",
         "vsummary.cogs.autosummary.autosummary",
     ]
-    sync.assert_awaited_once_with()
+    # The empty global sync removes commands registered by earlier versions.
+    assert synced == [(789, ["sample"]), (None, [])]
     await bot.close()
 
 
@@ -2995,6 +3021,14 @@ async def test_startup_requires_all_credentials(monkeypatch, caplog, tmp_path):
 
     assert missing_holodex_key.value.code == 1
     assert "HOLODEX_API_KEY is required" in caplog.text
+
+    monkeypatch.setenv("HOLODEX_API_KEY", "test-holodex-key")
+
+    with pytest.raises(SystemExit) as missing_guild:
+        await main_module.async_main()
+
+    assert missing_guild.value.code == 1
+    assert "discord.guild_id is required" in caplog.text
     mongo_client.assert_not_called()
 
 
@@ -3009,6 +3043,7 @@ async def test_startup_rejects_invalid_injected_holodex_key(monkeypatch, caplog)
         discord_token="token",
         mongodb_uri="mongodb://localhost",
         holodex_api_key="private-key\ninvalid",
+        discord_guild_id=789,
     )
 
     with pytest.raises(SystemExit) as error:
@@ -3053,6 +3088,7 @@ async def test_startup_configures_timezone_aware_mongodb_datetimes(monkeypatch):
                 discord_token="token",
                 mongodb_uri="mongodb://localhost",
                 holodex_api_key="test-holodex-key",
+                discord_guild_id=789,
             )
         )
 
@@ -3066,7 +3102,9 @@ async def test_startup_configures_timezone_aware_mongodb_datetimes(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bot_error", [None, RuntimeError("Discord failed")])
+@pytest.mark.parametrize(
+    "bot_error", [None, RuntimeError("Discord failed"), SettingsError("wrong server")]
+)
 async def test_startup_wires_and_closes_external_clients(monkeypatch, bot_error):
     events = []
     database = object()
@@ -3106,12 +3144,14 @@ async def test_startup_wires_and_closes_external_clients(monkeypatch, bot_error)
         discord_token="token",
         mongodb_uri="mongodb://localhost",
         holodex_api_key="test-holodex-key",
+        discord_guild_id=789,
     )
 
     if bot_error is None:
         await main_module.async_main(settings)
     else:
-        with pytest.raises(RuntimeError, match="Discord failed"):
+        expected = SystemExit if isinstance(bot_error, SettingsError) else RuntimeError
+        with pytest.raises(expected):
             await main_module.async_main(settings)
 
     assert events == ["initialize", "notebook"]
@@ -3220,3 +3260,231 @@ async def test_quota_midway_preserves_details_and_cached_results_bypass_quota():
     assert [item["detail"] for item in result] == ["First detail", "Second detail"]
     cached_client.settings.get_usage.assert_not_awaited()
     assert not cached_client.created
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "denied", "missing"),
+    [
+        ("topics", "send_messages", "Send Messages"),
+        ("detail", "create_public_threads", "Create Public Threads"),
+    ],
+)
+async def test_commands_refuse_channels_without_required_permissions(
+    command, denied, missing
+):
+    manual_summary = SimpleNamespace(enqueue=AsyncMock())
+    cog = Summarizer(
+        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
+    )
+    interaction = FakeInteraction()
+    interaction.app_permissions.update(**{denied: False})
+
+    await getattr(Summarizer, command).callback(cog, interaction, VIDEO_ID)
+
+    assert interaction.followup.messages == [
+        (
+            (
+                "I can't post results in this channel. Ask a server admin to give "
+                f"me: {missing}."
+            ),
+            {"ephemeral": True},
+        )
+    ]
+    manual_summary.enqueue.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_single_detail_does_not_need_thread_permissions():
+    manual_summary = SimpleNamespace(enqueue=AsyncMock())
+    cog = Summarizer(
+        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
+    )
+    interaction = FakeInteraction()
+    interaction.app_permissions.update(
+        create_public_threads=False, send_messages_in_threads=False
+    )
+
+    await Summarizer.detail.callback(cog, interaction, VIDEO_ID, 1)
+
+    manual_summary.enqueue.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "level", "text"),
+    [
+        ({}, logging.INFO, "has the required permissions"),
+        ({"threads": False}, logging.ERROR, "Create Public Threads"),
+        ({"embeds": False}, logging.WARNING, "Embed Links"),
+        (None, logging.ERROR, "not found"),
+    ],
+)
+async def test_bot_reports_channel_permissions_when_ready(
+    monkeypatch, caplog, options, level, text
+):
+    channel = None if options is None else make_text_channel(**options)[0]
+    bot = Bot(
+        notebook_client=object(),
+        settings=RuntimeConfig(discord_guild_id=789, auto_summary_channel_id=123),
+        holodex=SimpleNamespace(aclose=AsyncMock()),
+    )
+    monkeypatch.setattr(Bot, "guilds", [make_guild(789)])
+    monkeypatch.setattr(bot, "get_channel", lambda _: channel)
+    try:
+        with caplog.at_level(logging.INFO, logger="vsummary.bot"):
+            await bot.on_ready()
+    finally:
+        await bot.close()
+
+    records = [r for r in caplog.records if r.name == "vsummary.bot"]
+    assert [record.levelno for record in records] == [level]
+    assert text in records[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_bot_checks_log_channel_and_skips_unset_channels(monkeypatch, caplog):
+    channel, _, _ = make_text_channel(threads=False, embeds=False)
+    monkeypatch.setattr(Bot, "get_channel", lambda _self, _id: channel)
+    monkeypatch.setattr(Bot, "guilds", [make_guild(789)])
+    for channel_id, count in ((None, 0), (456, 1)):
+        caplog.clear()
+        bot = Bot(
+            notebook_client=object(),
+            settings=RuntimeConfig(
+                discord_guild_id=789, discord_log_channel_id=channel_id
+            ),
+            holodex=SimpleNamespace(aclose=AsyncMock()),
+        )
+        with caplog.at_level(logging.INFO, logger="vsummary.bot"):
+            await bot.on_ready()
+        await bot.close()
+        records = [r for r in caplog.records if r.name == "vsummary.bot"]
+        assert [record.levelno for record in records] == [logging.INFO] * count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [discord.Forbidden, discord.NotFound])
+async def test_bot_setup_explains_an_unreachable_server(monkeypatch, error_type):
+    bot = make_bot()
+    error = error_type(SimpleNamespace(status=403, reason="error"), {"code": 50001})
+    monkeypatch.setattr(bot, "load_extension", AsyncMock())
+    monkeypatch.setattr(bot.tree, "sync", AsyncMock(side_effect=error))
+
+    with pytest.raises(SettingsError, match="discord.guild_id"):
+        await bot.setup_hook()
+
+    bot.tree.sync.assert_awaited_once()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_setup_requires_a_server(monkeypatch):
+    bot = make_bot(discord_guild_id=None)
+    monkeypatch.setattr(bot, "load_extension", AsyncMock())
+    monkeypatch.setattr(bot.tree, "sync", AsyncMock())
+
+    with pytest.raises(SettingsError, match="discord.guild_id is required"):
+        await bot.setup_hook()
+
+    bot.tree.sync.assert_not_awaited()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guild_id", "configured", "allowed"),
+    [(789, 789, True), (111, 789, False), (None, 789, False), (None, None, False)],
+)
+async def test_commands_only_run_in_the_configured_server(
+    guild_id, configured, allowed
+):
+    bot = make_bot(discord_guild_id=configured)
+    interaction = FakeInteraction()
+    interaction.guild_id = guild_id
+
+    assert await bot.tree.interaction_check(interaction) is allowed
+
+    if allowed:
+        assert interaction.response.sent is None
+    else:
+        assert "server" in interaction.response.sent
+        assert interaction.response.sent_kwargs == {"ephemeral": True}
+    await bot.close()
+
+
+def make_guild(guild_id, **kwargs):
+    return SimpleNamespace(id=guild_id, name="Server", leave=AsyncMock(**kwargs))
+
+
+@pytest.mark.asyncio
+async def test_bot_leaves_other_servers(monkeypatch, caplog):
+    error = discord.HTTPException(SimpleNamespace(status=500, reason="error"), "down")
+    home, failing, other = (
+        make_guild(789),
+        make_guild(1, side_effect=error),
+        make_guild(2),
+    )
+    monkeypatch.setattr(Bot, "guilds", [home, failing, other])
+    bot = make_bot()
+
+    await bot.on_ready()
+
+    home.leave.assert_not_awaited()
+    failing.leave.assert_awaited_once()
+    other.leave.assert_awaited_once()
+    assert "Could not leave server 1" in caplog.text
+
+    joined = make_guild(3)
+    await bot.on_guild_join(joined)
+    await bot.on_guild_join(home)
+    joined.leave.assert_awaited_once()
+    home.leave.assert_not_awaited()
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_leaves_nothing_when_its_own_server_is_absent(monkeypatch, caplog):
+    other = make_guild(2)
+    monkeypatch.setattr(Bot, "guilds", [other])
+    bot = make_bot()
+
+    await bot.on_ready()
+
+    other.leave.assert_not_awaited()
+    assert "not a member of the configured server 789" in caplog.text
+    await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_reports_a_channel_in_another_server(monkeypatch, caplog):
+    channel, _, _ = make_text_channel()
+    channel.guild.id = 111
+    bot = make_bot(auto_summary_channel_id=123)
+    monkeypatch.setattr(bot, "get_channel", lambda _: channel)
+
+    bot._report_channel_permissions()
+
+    assert "Auto-summary channel 123 is not in the configured server" in caplog.text
+    await bot.close()
+
+
+def test_management_commands_default_to_server_managers():
+    managed = {
+        "addchannel",
+        "removechannel",
+        "addignoredtopic",
+        "removeignoredtopic",
+        "deletecache",
+        "canceljob",
+    }
+    commands = [
+        *Autosummary.__cog_app_commands__,
+        *Summarizer.__cog_app_commands__,
+    ]
+    restricted = {c.name for c in commands if c.default_permissions is not None}
+
+    assert restricted == managed
+    for command in commands:
+        if command.name in managed:
+            assert command.default_permissions == discord.Permissions(manage_guild=True)
