@@ -44,6 +44,11 @@ from vsummary.util.holodex import (
     PermanentHolodexError,
     TransientHolodexError,
 )
+from vsummary.util.permissions import (
+    bot_permissions,
+    in_configured_server,
+    missing_permissions,
+)
 from vsummary.util.summarizer import (
     PermanentSummaryError,
     TransientSummaryError,
@@ -623,8 +628,8 @@ class Autosummary(commands.Cog):
         """Resolve the configured automatic summary destination from Discord's cache.
 
         Returns:
-            Cached channel, or ``None`` when the destination is unavailable or
-                unconfigured.
+            Cached channel, or ``None`` when the destination is unavailable,
+                unconfigured, in another server, or lacks a required permission.
         """
         try:
             channel_id = configured_auto_summary_channel_id(self.settings)
@@ -645,6 +650,31 @@ class Autosummary(commands.Cog):
                 channel_id,
                 discord_channel_id=channel_id,
             )
+            return None
+        if not in_configured_server(channel, self.config.discord_guild_id):
+            log_event(
+                logger,
+                logging.ERROR,
+                "Auto-summary channel %s is not in the configured server; "
+                "pausing auto-summary jobs.",
+                channel_id,
+                discord_channel_id=channel_id,
+            )
+            return None
+        missing = missing_permissions(
+            channel, bot_permissions(channel), opens_thread=True
+        )
+        if missing:
+            log_event(
+                logger,
+                logging.ERROR,
+                "Missing permissions in auto-summary channel %s: %s; "
+                "pausing auto-summary jobs.",
+                channel_id,
+                ", ".join(missing),
+                discord_channel_id=channel_id,
+            )
+            return None
         return channel
 
     async def _send_to_channel(self, channel, text: str):
@@ -741,6 +771,7 @@ class Autosummary(commands.Cog):
         description="Ignore a Holodex topic for future automatic summaries.",
     )
     @app_commands.describe(topic_id="The Holodex topic ID to ignore.")
+    @app_commands.default_permissions(manage_guild=True)
     async def addignoredtopic(self, interaction: discord.Interaction, topic_id: str):
         """Append an ignore decision for subsequently published videos.
 
@@ -780,6 +811,7 @@ class Autosummary(commands.Cog):
         description="Allow a Holodex topic in future automatic summaries.",
     )
     @app_commands.describe(topic_id="The Holodex topic ID to allow.")
+    @app_commands.default_permissions(manage_guild=True)
     async def removeignoredtopic(self, interaction: discord.Interaction, topic_id: str):
         """Append an allow decision for subsequently published videos.
 
@@ -848,6 +880,7 @@ class Autosummary(commands.Cog):
     @app_commands.describe(
         channel_id="The Holodex/YouTube channel ID (e.g. UCQ0UDLQCjY0rmuxCDE38FGg)."
     )
+    @app_commands.default_permissions(manage_guild=True)
     async def addchannel(self, interaction: discord.Interaction, channel_id: str):
         """Validate a Holodex channel and save its subscription for future streams.
 
@@ -934,6 +967,7 @@ class Autosummary(commands.Cog):
     @app_commands.describe(
         channel_id="The Holodex/YouTube channel ID to stop following."
     )
+    @app_commands.default_permissions(manage_guild=True)
     async def removechannel(self, interaction: discord.Interaction, channel_id: str):
         """Unfollow a channel and delete its queued or ready-to-deliver automatic jobs.
 

@@ -63,7 +63,11 @@ def test_settings_loads_typed_toml_options_and_keeps_database_fixed():
     settings = Settings.from_mapping(
         SECRETS,
         config={
-            "discord": {"auto_summary_channel_id": 123, "send_interval_seconds": 0.5},
+            "discord": {
+                "guild_id": 789,
+                "auto_summary_channel_id": 123,
+                "send_interval_seconds": 0.5,
+            },
             "retries": {
                 "source_limit": 4,
                 "delivery_limit": 3,
@@ -86,6 +90,7 @@ def test_settings_loads_typed_toml_options_and_keeps_database_fixed():
     )
     assert settings.discord_token == "token"
     assert settings.mongodb_database == "VSummary"
+    assert settings.discord_guild_id == 789
     assert settings.auto_summary_channel_id == 123
     assert settings.discord_send_interval_seconds == 0.5
     assert settings.source_retry_limit == 4
@@ -225,6 +230,8 @@ def test_media_settings_are_rejected(tmp_path):
         ),
         ("retries", "initial_delay_seconds", float("inf")),
         ("discord", "auto_summary_channel_id", True),
+        ("discord", "guild_id", "789"),
+        ("discord", "guild_id", 0),
         ("discord", "send_interval_seconds", -1),
         ("retries", "invalid_response_retries", -1),
         ("retries", "source_limit", True),

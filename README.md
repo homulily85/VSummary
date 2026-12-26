@@ -35,6 +35,8 @@ for a video shared in your server.
 3. The bot posts the completed result back into the channel where the request
    was made.
 
+Each bot serves one server, set with `discord.guild_id` in `config.toml`.
+
 For automatic recaps, add a Vtuber's YouTube channel with `/addchannel` and set
 the destination with `discord.auto_summary_channel_id` in `config.toml`.
 

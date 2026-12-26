@@ -15,6 +15,7 @@ from vsummary.model.channel import (
 )
 from vsummary.util.discord import send_limited, split_message
 from vsummary.util.generic_media import GenericMediaError
+from vsummary.util.permissions import missing_permissions
 from vsummary.util.video import (
     VIDEO_SOURCE_LABELS,
     UnsupportedVideoSource,
@@ -130,6 +131,35 @@ class Summarizer(commands.Cog):
         """
         self.bot = bot
 
+    async def _refuse_channel(
+        self, interaction: discord.Interaction, *, opens_thread: bool
+    ) -> bool:
+        """Tell the user privately when results cannot be posted in this channel.
+
+        Args:
+            interaction: Deferred command with the bot's permissions in its channel.
+            opens_thread: Whether the result may need a new thread.
+
+        Returns:
+            Whether the request was refused.
+
+        Raises:
+            discord.HTTPException: If the follow-up fails.
+        """
+        missing = missing_permissions(
+            interaction.channel, interaction.app_permissions, opens_thread=opens_thread
+        )
+        if not missing:
+            return False
+        await send_limited(
+            self.bot,
+            interaction.followup.send,
+            "I can't post results in this channel. Ask a server admin to give me: "
+            f"{', '.join(missing)}.",
+            ephemeral=True,
+        )
+        return True
+
     @app_commands.command(name="topics", description="Get topic list from a video.")
     @app_commands.describe(
         video_url_or_id=(
@@ -156,6 +186,8 @@ class Summarizer(commands.Cog):
             pymongo.errors.PyMongoError: If the job cannot be saved.
         """
         await interaction.response.defer(thinking=True, ephemeral=True)
+        if await self._refuse_channel(interaction, opens_thread=False):
+            return
 
         try:
             ref = await _resolve_manual_source(video_url_or_id)
@@ -213,6 +245,8 @@ class Summarizer(commands.Cog):
             pymongo.errors.PyMongoError: If the job cannot be saved.
         """
         await interaction.response.defer(thinking=True, ephemeral=True)
+        if await self._refuse_channel(interaction, opens_thread=topic_index is None):
+            return
 
         try:
             ref = await _resolve_manual_source(video_url_or_id)
@@ -251,6 +285,7 @@ class Summarizer(commands.Cog):
     @app_commands.describe(
         video_url_or_id="A YouTube ID or the URL of the cached video or audio item."
     )
+    @app_commands.default_permissions(manage_guild=True)
     async def deletecache(self, interaction: discord.Interaction, video_url_or_id: str):
         """Clear cached summaries for one video and report the result privately.
 
@@ -297,6 +332,7 @@ class Summarizer(commands.Cog):
         name="canceljob", description="Cancel a summary job before delivery starts."
     )
     @app_commands.describe(job_id="The job ID shown in /queue.")
+    @app_commands.default_permissions(manage_guild=True)
     async def canceljob(self, interaction: discord.Interaction, job_id: str):
         """Cancel one queued, generating, or ready-to-deliver summary job."""
         await interaction.response.defer(thinking=True, ephemeral=True)

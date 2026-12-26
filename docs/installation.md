@@ -52,13 +52,20 @@ brew install ffmpeg
    secret.
 3. In **OAuth2 → URL Generator**, select the `bot` and `applications.commands`
    scopes, then open the generated URL to invite the bot to your server.
+   Each server needs its own bot, MongoDB server, and NotebookLM account. The bot
+   works only in the server set by `discord.guild_id` and **leaves every other
+   server**. Turn off **Public Bot** on the **Bot** page so others cannot invite it.
 4. Grant the bot these permissions in each destination channel, including the
    automatic-summary channel:
    - **View Channel**
    - **Send Messages**
-   - **Embed Links**, to post results as cards instead of plain text
-   - **Create Public Threads** and **Send Messages in Threads**, to collect the
-     details of all topics in a thread
+   - **Create Public Threads** and **Send Messages in Threads**, required for
+     automatic summaries and for `/detail` without a topic number
+   - **Embed Links** (optional), to post results as cards instead of plain text
+
+   When the bot connects, it checks the automatic-summary and log channels and
+   logs anything missing. Automatic summaries pause while a required permission is
+   missing and resume at the next poll, within 30 minutes of granting it.
 
 ### 4. Configure secrets and operational settings
 
@@ -85,6 +92,7 @@ For example:
 
 ```toml
 [discord]
+guild_id = 345678901234567890
 auto_summary_channel_id = 123456789012345678
 send_interval_seconds = 1.0
 
@@ -93,10 +101,13 @@ discord_channel_id = 234567890123456789
 level = "INFO"
 ```
 
-Omitted settings use the defaults below.
+`discord.guild_id` is required. To copy it, enable **Developer Mode** in Discord's
+advanced settings, then right-click your server and choose **Copy Server ID**.
+Other omitted settings use the defaults below.
 
 | TOML option | Default | Purpose |
 | --- | --- | --- |
+| `discord.guild_id` | Required | The only server the bot serves. Channels below must belong to it. |
 | `discord.auto_summary_channel_id` | Omitted | Destination for automatic summaries. |
 | `discord.send_interval_seconds` | `1.0` | Minimum gap between outbound messages. |
 | `retries.source_limit` | `5` | Native generation failure threshold. |
@@ -152,12 +163,12 @@ install -m 600 /path/to/master_token.json \
 ### 2. Pull and start the container
 
 Fill in `DISCORD_TOKEN`, `MONGODB_URI`, and `HOLODEX_API_KEY` in `.env` using the
-[example environment file](../.env.example). Use an empty `config.toml` for defaults
-or customize the [example configuration](../config.example.toml).
+[example environment file](../.env.example). Create `config.toml` with at
+least `discord.guild_id`, or customize the [example configuration](../config.example.toml).
 
 ```bash
 chmod 600 .env
-touch config.toml
+printf '[discord]\nguild_id = 345678901234567890\n' > config.toml  # Use your server ID.
 docker pull homulily85/vsummary:latest
 docker run -d --name vsummary --init --restart unless-stopped \
   --user "$(id -u):$(id -g)" \

@@ -1020,23 +1020,40 @@ async def test_all_details_are_posted_in_a_thread(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["permission", "rejected", "thread", "single"])
-async def test_all_details_stay_in_the_channel_without_a_new_thread(monkeypatch, case):
+@pytest.mark.parametrize("case", ["thread", "single"])
+async def test_details_are_posted_in_place_when_no_thread_is_needed(monkeypatch, case):
     details = TWO_DETAILS[:1] if case == "single" else TWO_DETAILS
     cog, job = await generate_details(monkeypatch, details)
-    channel, message, _ = make_text_channel(threads=case != "permission")
-    if case == "rejected":
-        message.create_thread.side_effect = http_error(discord.Forbidden, 403, 50013)
-    elif case == "thread":
+    channel, message, _ = make_text_channel(threads=False)
+    if case == "thread":
         channel = SimpleNamespace(send=channel.send)
     cog.bot.get_channel = lambda _: channel
 
     assert await cog._deliver(job)
 
     titles = [c.kwargs["embed"].title for c in channel.send.await_args_list]
-    expected = ["1. Intro", "2. Outro"][: len(details)]
-    assert titles == (["Title", *expected] if case == "rejected" else expected)
-    assert message.create_thread.await_count == (case == "rejected")
+    assert titles == ["1. Intro", "2. Outro"][: len(details)]
+    message.create_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_details_are_not_posted_in_the_channel_without_thread_permission(
+    monkeypatch, rejected
+):
+    cog, job = await generate_details(monkeypatch, TWO_DETAILS)
+    channel, message, _ = make_text_channel(threads=rejected)
+    message.create_thread.side_effect = http_error(discord.Forbidden, 403, 50013)
+    cog.bot.get_channel = lambda _: channel
+
+    assert not await cog._deliver(job)
+
+    titles = [c.kwargs["embed"].title for c in channel.send.await_args_list]
+    assert titles == (["Title"] if rejected else [])
+    assert job.status is JobStatus.READY_TO_DELIVER
+    assert job.delivery_chunk_index == 0
+    if not rejected:
+        assert "Create Public Threads, Send Messages in Threads" in job.last_error
 
 
 @pytest.mark.asyncio

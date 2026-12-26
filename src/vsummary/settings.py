@@ -23,6 +23,7 @@ class RuntimeConfig:
     """Define the immutable operational settings shared by the bot and workers.
 
     Attributes:
+        discord_guild_id: The only Discord server this bot serves. Startup requires it.
         auto_summary_channel_id: Discord destination for automatic summaries, or
             ``None``.
         discord_send_interval_seconds: Minimum interval between Discord sends.
@@ -45,6 +46,7 @@ class RuntimeConfig:
         discord_log_min_level: Minimum severity accepted by the Discord log sink.
     """
 
+    discord_guild_id: int | None = None
     auto_summary_channel_id: int | None = None
     discord_send_interval_seconds: float = 1.0
     source_retry_limit: int = 5
@@ -112,6 +114,7 @@ DEFAULT_CONFIG = RuntimeConfig()
 
 _CONFIG_SECTIONS = {
     "discord": {
+        "guild_id": "discord_guild_id",
         "auto_summary_channel_id": "auto_summary_channel_id",
         "send_interval_seconds": "discord_send_interval_seconds",
     },
@@ -299,9 +302,8 @@ def _config_value(name: str, value: object, label: str) -> object:
     default = getattr(DEFAULT_CONFIG, name)
     if default is None:
         if type(value) is not int or value <= 0:
-            raise SettingsError(
-                f"{label} must be a positive integer; omit it to disable"
-            )
+            hint = "" if name == "discord_guild_id" else "; omit it to disable"
+            raise SettingsError(f"{label} must be a positive integer{hint}")
         return value
     if isinstance(default, bool):
         if type(value) is not bool:
