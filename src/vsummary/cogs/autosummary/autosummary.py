@@ -18,6 +18,11 @@ from vsummary.model.channel import (
 )
 from vsummary.model.video import Topic
 from vsummary.services.notebook_quota import NotebookQuotaExceeded
+from vsummary.services.result_cards import (
+    format_detail_chunks,
+    resolve_detail_destination,
+    send_detail_card,
+)
 from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.services.summary_retry import delivery_failure, source_failure
 from vsummary.settings import (
@@ -476,7 +481,11 @@ class Autosummary(commands.Cog):
         return None
 
     async def _deliver_for_job(self, job):
-        """Render missing chunks and deliver the remaining automatic summary payload.
+        """Render missing cards and deliver the remaining automatic summary payload.
+
+        Post an overview in the configured channel and the topics in its thread when
+        Discord allows it. Send failure notices and text saved by earlier versions
+        unchanged.
 
         Args:
             job: Automatic job with stored topic details or previously rendered chunks.
@@ -489,10 +498,25 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If a job checkpoint cannot be saved.
         """
         if not job.delivery_chunks:
-            job.delivery_chunks = split_message(
-                self._summary_message(job, job.summary_details)
+            job.delivery_chunks, job.detail_headings = format_detail_chunks(
+                [self._as_topic(detail) for detail in job.summary_details]
             )
             job.delivery_chunk_index = 0
+        has_cards = bool(job.detail_headings) and not job.failure_notice
+
+        async def resolve_channel():
+            """Resolve the configured channel, or the thread for its topic cards.
+
+            Raises:
+                discord.HTTPException: If the overview or thread cannot be created.
+                LeaseLostError: If another worker owns the job.
+            """
+            channel = await self._get_auto_summary_channel()
+            if channel is None or not has_cards:
+                return channel
+            return await resolve_detail_destination(
+                self.bot, channel, job, self._save_item
+            )
 
         async def send(channel, chunk):
             """Send one automatic-job chunk through the shared rate limiter.
@@ -504,10 +528,17 @@ class Autosummary(commands.Cog):
             Raises:
                 discord.HTTPException: If Discord cannot send the chunk.
             """
+            if has_cards:
+                await send_detail_card(self.bot, channel, job, chunk)
+                return
             await send_limited(self.bot, channel.send, chunk)
 
         return await self.jobs.deliver(
-            job, self._get_auto_summary_channel, send, self._save_item
+            job,
+            resolve_channel,
+            send,
+            self._save_item,
+            checkpoint_each_chunk=has_cards,
         )
 
     async def _handle_source_error(
@@ -557,26 +588,6 @@ class Autosummary(commands.Cog):
         delivery_failure(job, exc, self.config)
         self._release_lease(job)
         return await self._save_item(job)
-
-    def _summary_message(self, job: SummaryJob, details) -> str:
-        """Render the video heading and ordered topics as Discord Markdown.
-
-        Args:
-            job: Automatic job with a title and channel name.
-            details: Iterable of topic objects or detail mappings.
-
-        Returns:
-            Unsplit message containing the metadata and topic explanations.
-
-        Raises:
-            KeyError: If a detail mapping lacks its topic name.
-            pydantic.ValidationError: If a detail mapping fails topic validation.
-        """
-        message = f"**Video:** {job.title}\n**Channel:** {job.channel_name}"
-        for detail in details:
-            topic = self._as_topic(detail)
-            message += f"\n\n**{topic.name}**\n{topic.detail or ''}"
-        return message
 
     def _failure_message(self, job: SummaryJob):
         """Format a notice describing a generation failure and the attempted source modes.

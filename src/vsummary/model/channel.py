@@ -5,7 +5,7 @@ from enum import Enum
 from typing import ClassVar, Literal, Self
 
 from beanie import Document
-from pydantic import Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pymongo import IndexModel
 
 from vsummary.model.video import Topic
@@ -130,6 +130,22 @@ class AutoSummaryTopicPolicy(Document):
         ]
 
 
+class DetailHeading(BaseModel):
+    """Identify the topic shown by one saved detail chunk.
+
+    Attributes:
+        topic_number: One-based position of the topic in the video.
+        topic_name: Display name of the topic.
+        part: One-based position of this chunk within the topic.
+        part_count: Number of chunks used by the topic.
+    """
+
+    topic_number: int = Field(gt=0)
+    topic_name: str
+    part: int = Field(default=1, gt=0)
+    part_count: int = Field(default=1, gt=0)
+
+
 class SummaryJob(Document):
     """Persist one automatic or manual request across generation and Discord delivery.
 
@@ -165,6 +181,10 @@ class SummaryJob(Document):
         delivery_chunks: Saved Discord message chunks in send order.
         delivery_chunk_index: Zero-based position of the next unsent chunk.
         topic_count: Total topics in a paginated manual topics result, if present.
+        detail_headings: Topic heading for each delivery chunk of an automatic or
+            manual detail result. Empty for other results and for jobs saved as plain text.
+        thread_starter_id: Discord message that opens the all-topics thread, once
+            posted. Discord gives the thread the same ID.
     """
 
     job_type: Literal["auto", "manual"]
@@ -195,6 +215,8 @@ class SummaryJob(Document):
     delivery_chunks: list[str] = Field(default_factory=list)
     delivery_chunk_index: int = 0
     topic_count: int | None = Field(default=None, gt=0)
+    detail_headings: list[DetailHeading] = Field(default_factory=list)
+    thread_starter_id: int | None = None
 
     @field_validator(
         "available_at",

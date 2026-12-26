@@ -170,6 +170,16 @@ Every outbound Discord message passes through the bot's shared rate limiter.
 Long output is split into non-empty chunks no longer than Discord's
 2,000-character limit, and delivery checkpoints each successful chunk.
 
+`/topics` pages, `/detail` results and automatic summaries are posted as embeds, with a plain-text
+fallback where the bot lacks **Embed Links**. An embed holds up to 4,096
+characters of details; longer topics are split and labelled `Part 1/2`.
+Automatic summaries and `/detail` without a topic index post one overview card
+with the video title and topic count, and put the details in a thread under it when there is more
+than one part. If the destination is itself a thread, or the bot cannot create
+threads, the details are posted in place without the overview. The overview's
+message ID is saved before the thread is created, so retries continue in the same
+thread. Failure notices are always posted in the destination channel.
+
 Automatic summary topic policies are global to the bot and stored as an
 effective-dated history. The first startup seeds the former built-in blacklist:
 `Original_Song`, `membersonly`, `shorts`, and `Music_Cover`. Discord server

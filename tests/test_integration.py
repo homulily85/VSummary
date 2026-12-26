@@ -98,8 +98,8 @@ class FakeChannelTarget:
     def __init__(self):
         self.messages = []
 
-    async def send(self, content):
-        self.messages.append(content)
+    async def send(self, content, *, embed=None, **_kwargs):
+        self.messages.append(embed.description if embed else content)
 
 
 class FakeNotebookClient:
@@ -206,7 +206,10 @@ class FakeSummaryJob:
         self.status = status
         self.job_type = job_type
         self.summary_details = []
+        self.source_url = None
         self.delivery_chunks = []
+        self.detail_headings = []
+        self.thread_starter_id = None
         self.delivery_chunk_index = 0
         self.delivery_retry_count = 0
         self.claimed_by = "worker"
@@ -897,7 +900,8 @@ async def test_current_language_applies_to_generation_but_not_saved_delivery(aut
     assert job.delivery_chunks == saved_chunks
     assert len(client.prompts) == 2
     assert "日本語の詳細" in "".join(
-        call.args[0] for call in target.send.await_args_list
+        call.args[0] or call.kwargs["embed"].description
+        for call in target.send.await_args_list
     )
     assert english.topics == [Topic(name="Concert", detail="English details")]
 
@@ -2211,12 +2215,9 @@ async def test_manual_detail_waits_for_auto_summary_and_reuses_cached_details(
     await detail_task
 
     assert job.status is JobStatus.READY_TO_DELIVER
-    assert job.delivery_chunks == [
-        (
-            "**Video:** A stream\n**Channel:** Test Channel\n\n"
-            "**Introduction**\nThe speaker introduces the subject."
-        )
-    ]
+    assert (job.title, job.channel_name) == ("A stream", "Test Channel")
+    assert job.detail_headings[0].topic_name == "Introduction"
+    assert job.delivery_chunks == ["The speaker introduces the subject."]
     assert len(client.created) == 1
     assert len(client.prompts) == 3
 
@@ -2873,9 +2874,7 @@ async def test_autosummary_processes_success_and_posts_summary(monkeypatch):
     await cog._process_pending_video(item)
 
     assert item.status is JobStatus.COMPLETED
-    assert target.messages == [
-        "**Video:** A stream\n**Channel:** Test\n\n**Intro**\nDetails\n\n**Outro**\nMore details"
-    ]
+    assert target.messages == ["Details", "More details"]
 
 
 @pytest.mark.asyncio

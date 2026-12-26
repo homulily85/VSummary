@@ -314,6 +314,10 @@ Key points an agent should know before touching `util/summarizer.py`:
 - `Autosummary` claims due jobs atomically before processing them. Keep
   generation and Discord delivery as separate retryable phases, and preserve
   the persisted summary payload across delivery failures.
+- `/topics`, `/detail` and automatic results are embeds built and sent by
+  `services/result_cards.py`, which falls back to text without **Embed Links**. `SummaryJob.detail_headings`
+  runs parallel to `delivery_chunks`; jobs without headings use the plain-text path.
+  Save `thread_starter_id` before creating a thread so retries reuse it.
 - Use `util/discord.py`'s `split_message` for Discord output. Every emitted
   chunk must be non-empty and at most 2,000 characters; keep boundary tests
   for long lines, punctuation, and exact-limit content.

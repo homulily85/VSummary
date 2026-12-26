@@ -6,16 +6,32 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-import discord
 from discord.ext import commands, tasks
 
-from vsummary.model.channel import JobStatus, ManualSummaryOperation, SummaryJob
+from vsummary.model.channel import (
+    JobStatus,
+    ManualSummaryOperation,
+    SummaryJob,
+)
 from vsummary.model.video import Topic
 from vsummary.services.notebook_quota import NotebookQuotaExceeded
+from vsummary.services.result_cards import (
+    escape_display_text,
+    format_detail_chunks,
+    resolve_detail_destination,
+    send_card,
+    send_detail_card,
+    short_label,
+    topic_count_label,
+    utf16_length,
+    video_embed,
+    video_title,
+    video_url,
+)
 from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.services.summary_retry import delivery_failure, source_failure
 from vsummary.settings import RuntimeConfig, Settings, runtime_config
-from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited, split_message
+from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited
 from vsummary.util.generic_media import (
     GenericMediaError,
     GenericMediaUnavailableError,
@@ -30,7 +46,7 @@ from vsummary.util.summarizer import (
     retry_invalid_summary_response,
 )
 from vsummary.util.twitch import TwitchAudioError, TwitchAudioUnavailableError
-from vsummary.util.video import VIDEO_SOURCE_LABELS, VideoRef, build_video_url
+from vsummary.util.video import VideoRef
 from vsummary.util.video_metadata import (
     VideoMetadata,
     VideoMetadataError,
@@ -46,21 +62,7 @@ logger = logging.getLogger(__name__)
 _TOPICS_PER_PAGE = 10
 # Leave room for the title, channel name, page number, and help in plain text.
 _TOPIC_PAGE_BODY_LIMIT = 1400
-_DETAIL_HELP = (
-    "Use `/detail video_url_or_id:<URL or ID> topic_index:<number>` to open a topic."
-)
-
-
-def _utf16_length(text: str) -> int:
-    """Measure text conservatively for Discord's character budget."""
-    return len(text.encode("utf-16-le")) // 2
-
-
-def _escape_display_text(text: str) -> str:
-    """Keep generated text from becoming Discord formatting or mentions."""
-    return discord.utils.escape_mentions(
-        discord.utils.escape_markdown(text, ignore_links=False)
-    )
+_DETAIL_HELP = "Use `/detail <URL> <number>` to open a topic."
 
 
 def _format_topic_pages(topics: Sequence[Topic]) -> list[str]:
@@ -69,9 +71,9 @@ def _format_topic_pages(topics: Sequence[Topic]) -> list[str]:
     rows: list[str] = []
     page_length = 0
     for index, topic in enumerate(topics, start=1):
-        name = _escape_display_text(" ".join(topic.name.split()))
+        name = escape_display_text(" ".join(topic.name.split()))
         row = f"**{index}.** {name}"
-        row_length = _utf16_length(row) + 1  # Include room for a line break.
+        row_length = utf16_length(row) + 1  # Include room for a line break.
         if rows and (
             len(rows) == _TOPICS_PER_PAGE
             or page_length + row_length > _TOPIC_PAGE_BODY_LIMIT
@@ -84,24 +86,6 @@ def _format_topic_pages(topics: Sequence[Topic]) -> list[str]:
     if rows:
         pages.append("\n".join(rows))
     return pages
-
-
-def _short_label(value: str | None, limit: int) -> str:
-    """Normalize metadata to a single line and abbreviate long labels."""
-    label = " ".join((value or "").split())
-    return label if len(label) <= limit else label[: limit - 1].rstrip() + "…"
-
-
-def _channel_accepts_embeds(channel) -> bool:
-    """Check cached permissions when available, otherwise let Discord decide."""
-    member = getattr(getattr(channel, "guild", None), "me", None)
-    if member is None:
-        return True
-    try:
-        return channel.permissions_for(member).embed_links
-    except discord.ClientException:
-        # A thread may be resolved even when its parent channel is missing from cache.
-        return True
 
 
 class ManualSummary(commands.Cog):
@@ -327,18 +311,18 @@ class ManualSummary(commands.Cog):
                     job.topic_index or 0,
                     **generation_options,
                 )
-                return split_message(self._format_detail(detail, metadata))
+                chunks, job.detail_headings = format_detail_chunks(
+                    [self._as_topic(detail)], (job.topic_index or 0) + 1
+                )
+                return chunks
 
             details = await get_topic_details_all(
                 self.bot.notebook_client, ref, **generation_options
             )
-            return [
-                chunk
-                for index, detail in enumerate(details)
-                for chunk in split_message(
-                    self._format_detail(detail, metadata if index == 0 else None)
-                )
-            ]
+            chunks, job.detail_headings = format_detail_chunks(
+                [self._as_topic(detail) for detail in details]
+            )
+            return chunks
 
         try:
             async with self.bot.video_work.for_video(ref):
@@ -386,8 +370,9 @@ class ManualSummary(commands.Cog):
     async def _deliver(self, job: SummaryJob):
         """Deliver saved chunks to the originating Discord channel.
 
-        Render paginated topic results as embeds and checkpoint each delivered page.
-        Keep the saved text path for legacy results, details, and failure notices.
+        Render topic pages and details as embeds and checkpoint each delivered one.
+        Post the details of several topics in a thread when Discord allows it. Keep
+        the saved text path for legacy results and failure notices.
 
         Args:
             job: Manual job with its saved delivery payload and destination.
@@ -403,20 +388,27 @@ class ManualSummary(commands.Cog):
             if job.operation == ManualSummaryOperation.TOPICS and not job.failure_notice
             else None
         )
+        has_cards = bool(job.detail_headings) and not job.failure_notice
 
         async def resolve_channel():
             """Resolve the destination for the enclosing job.
 
             Returns:
-                Cached or fetched Discord channel.
+                Cached or fetched Discord channel, or the thread for its details.
 
             Raises:
-                discord.HTTPException: If the channel is absent from the cache and the
-                    fetch fails.
+                discord.HTTPException: If a channel is absent from the cache and the
+                    fetch fails, or the thread cannot be opened.
+                LeaseLostError: If another worker owns the job.
             """
-            return self.bot.get_channel(
+            channel = self.bot.get_channel(
                 job.discord_channel_id
             ) or await self.bot.fetch_channel(job.discord_channel_id)
+            if has_cards and job.operation == ManualSummaryOperation.DETAIL_ALL:
+                return await resolve_detail_destination(
+                    self.bot, channel, job, self._save
+                )
+            return channel
 
         async def send(channel, chunk):
             """Send one manual-job chunk through the shared rate limiter.
@@ -431,13 +423,16 @@ class ManualSummary(commands.Cog):
             if topic_count is not None:
                 await self._send_topic_page(channel, job, chunk, topic_count)
                 return
+            if has_cards:
+                await send_detail_card(self.bot, channel, job, chunk)
+                return
             if (
                 job.operation == ManualSummaryOperation.TOPICS
                 and job.delivery_chunk_index == 0
                 and not job.failure_notice
             ):
                 with_intro = "Here are the topics mentioned in the video:\n" + chunk
-                if _utf16_length(with_intro) <= DISCORD_MESSAGE_LIMIT:
+                if utf16_length(with_intro) <= DISCORD_MESSAGE_LIMIT:
                     chunk = with_intro
             await send_limited(self.bot, channel.send, chunk)
 
@@ -446,54 +441,37 @@ class ManualSummary(commands.Cog):
             resolve_channel,
             send,
             self._save,
-            checkpoint_each_chunk=topic_count is not None,
+            checkpoint_each_chunk=topic_count is not None or has_cards,
         )
 
     async def _send_topic_page(
         self, channel, job: SummaryJob, rows: str, topic_count: int
     ) -> None:
         """Post one saved topics page as an embed or a bounded text message."""
-        source_label = VIDEO_SOURCE_LABELS[job.source]
-        title = f"Topics · {_short_label(job.title, 100) or source_label}"
-        channel_name = _short_label(job.channel_name, 80)
-        url = build_video_url(
-            VideoRef(source=job.source, video_id=job.video_id, url=job.source_url)
-        )
         page = job.delivery_chunk_index + 1
         page_count = len(job.delivery_chunks)
-        noun = "topic" if topic_count == 1 else "topics"
-        footer = f"Page {page}/{page_count} · {topic_count} {noun}"
-        mentions = discord.AllowedMentions.none()
+        footer = topic_count_label(topic_count)
+        if page_count > 1:
+            footer = f"Page {page}/{page_count} · {footer}"
+        # Only the last page explains how to open a topic.
+        help_text = _DETAIL_HELP if page == page_count else ""
 
-        if _channel_accepts_embeds(channel):
-            embed = discord.Embed(
-                title=title,
-                url=url,
-                description=f"{rows}\n\n{_DETAIL_HELP}",
-                colour=discord.Colour.blurple(),
-            )
-            if channel_name:
-                embed.set_author(name=channel_name)
-            embed.set_footer(text=footer)
-            try:
-                await send_limited(
-                    self.bot, channel.send, None, embed=embed, allowed_mentions=mentions
-                )
-                return
-            except discord.Forbidden as exc:
-                if exc.code != 50013:  # Missing Permissions
-                    raise
+        title = video_title(job)
+        embed = video_embed(job, title, f"{rows}\n\n{help_text}".rstrip(), footer)
 
-        header = f"**{_escape_display_text(title)}**"
-        if channel_name:
-            header += f"\nChannel: {_escape_display_text(channel_name)}"
-        body = f"\n\n{rows}\n\n{footer}\n{_DETAIL_HELP}"
-        source = f"\n<{url}>"
-        if _utf16_length(header + source + body) <= DISCORD_MESSAGE_LIMIT:
+        header = f"**{escape_display_text(title)}**"
+        if channel_name := short_label(job.channel_name, 80):
+            header += f"\nChannel: {escape_display_text(channel_name)}"
+        body = f"\n\n{rows}\n\n{footer}\n{help_text}".rstrip()
+        source = f"\n<{video_url(job)}>"
+        if utf16_length(header + source + body) <= DISCORD_MESSAGE_LIMIT:
             header += source
-        await send_limited(
-            self.bot, channel.send, header + body, allowed_mentions=mentions
-        )
+        await send_card(self.bot, channel, embed, header + body)
+
+    @staticmethod
+    def _as_topic(detail) -> Topic:
+        """Convert a generated detail mapping to a topic."""
+        return Topic(name=detail["topic_name"], detail=detail["detail"])
 
     async def _fail(self, job, exc, *, permanent=False, allow_youtube_fallback=False):
         """Record a source failure, schedule the next action, and release the lease.
@@ -555,29 +533,6 @@ class ManualSummary(commands.Cog):
             job: Job whose lease fields should be cleared.
         """
         SummaryJobService.release(job)
-
-    @staticmethod
-    def _format_detail(detail, metadata) -> str:
-        """Render one topic as Discord Markdown with an optional video heading.
-
-        Args:
-            detail: Mapping with ``topic_name`` and ``detail`` entries.
-            metadata: Video metadata to place above the topic, or ``None`` for topic
-                text alone.
-
-        Returns:
-            Formatted detail, including title and channel when supplied.
-
-        Raises:
-            KeyError: If either detail field is missing.
-        """
-        message = f"**{detail['topic_name']}**\n{detail['detail']}"
-        if metadata is None:
-            return message
-        heading = f"**Video:** {metadata.title}"
-        if metadata.channel_name:
-            heading += f"\n**Channel:** {metadata.channel_name}"
-        return f"{heading}\n\n{message}"
 
     @staticmethod
     def _stored_metadata(job: SummaryJob) -> VideoMetadata | None:
