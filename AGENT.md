@@ -177,6 +177,8 @@ Notes for agents:
   regenerate NotebookLM output.
 - Catch and log errors inside every `tasks.loop` body. discord.py stops a loop
   permanently when an error such as `PyMongoError` escapes it.
+- At shutdown each worker cancels its loop, then calls `release_claims()`. Keep that
+  order, so the worker cannot claim or save a job after releasing it.
 - `SummaryJob` claims have a lease. Keep `claimed_by` checks on every worker
   write and checkpoint Discord chunk delivery before attempting later chunks.
 - `util/youtube.py` is YouTube-only. Use `util/video.py` for the

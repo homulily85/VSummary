@@ -16,6 +16,8 @@ from vsummary.settings import RuntimeConfig
 from vsummary.util.discord import split_message
 
 _JOB_LEASE_DURATION = timedelta(seconds=900)
+# Two workers must finish within Docker's default ten-second stop period.
+_RELEASE_TIMEOUT_SECONDS = 3
 
 
 class LeaseLostError(Exception):
@@ -161,6 +163,35 @@ class SummaryJobService:
             job: Job whose claim will be cleared on the next successful save.
         """
         job.claimed_by = job.claimed_at = job.lease_expires_at = None
+
+    async def release_claims(self) -> None:
+        """Let another worker continue this worker's running jobs at once.
+
+        Call this only when the worker is stopping. Jobs keep their phase and saved
+        progress. Log a failure instead of raising it, because the claims expire anyway.
+        """
+        unclaimed = {"claimed_by": None, "claimed_at": None, "lease_expires_at": None}
+        try:
+            async with asyncio.timeout(_RELEASE_TIMEOUT_SECONDS):
+                await SummaryJob.get_pymongo_collection().update_many(
+                    {
+                        "job_type": self.job_type,
+                        "claimed_by": self.worker_id,
+                        "status": {
+                            "$in": [
+                                JobStatus.GENERATING.value,
+                                JobStatus.DELIVERING.value,
+                            ]
+                        },
+                    },
+                    {"$set": unclaimed},
+                )
+        except Exception as exc:  # noqa: BLE001 - shutdown must continue
+            self.logger.warning(
+                "Could not release running summary jobs (%s); they resume after their "
+                "claims expire",
+                type(exc).__name__,
+            )
 
     async def renew(self, job: SummaryJob) -> bool:
         """Extend a matching job lease from the current UTC time.

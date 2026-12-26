@@ -74,8 +74,10 @@ without posting when the topic is ignored under the policy effective at the
 video's publication time. If the lookup fails or Holodex has no topic, the bot
 tries once more and then proceeds with generation if the topic is still unknown.
 Other jobs generate and persist topics, then deliver the saved chunks to
-`discord.auto_summary_channel_id`. An expired lease can be reclaimed by another worker
-after a restart or interrupted process.
+`discord.auto_summary_channel_id`.
+
+A normal shutdown releases the job each worker is running, so the next start continues
+it at once. After a crash, the job waits for its 15-minute lease to expire.
 
 ### Topic extraction and details
 

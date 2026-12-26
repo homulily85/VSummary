@@ -116,8 +116,10 @@ class ManualSummary(commands.Cog):
         self.worker_loop.cancel()
 
     async def close(self):
-        """Request cancellation of the manual worker during application shutdown."""
+        """Stop the worker at shutdown and release its job for the next start."""
+        # Cancel first, so the worker cannot claim or save anything after the release.
         self.worker_loop.cancel()
+        await self.jobs.release_claims()
 
     @tasks.loop(seconds=10)
     async def worker_loop(self):

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -7,9 +8,12 @@ from discord_fakes import make_text_channel, reload_job
 from workers import make_auto_worker, make_worker_bot
 
 import vsummary.cogs.autosummary.worker as worker_module
+from vsummary.cogs.autosummary.autosummary import Autosummary
 from vsummary.cogs.autosummary.worker import AutoSummaryWorker
+from vsummary.cogs.manualsummary.manualsummary import ManualSummary
 from vsummary.model.channel import JobStatus, SummaryJob
 from vsummary.model.video import Topic
+from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.settings import RuntimeConfig
 from vsummary.util.holodex import TransientHolodexError
 from vsummary.util.summarizer import (
@@ -818,3 +822,41 @@ async def test_auto_worker_stops_claiming_when_permissions_are_lost():
     await cog.process_due_videos()
 
     cog._claim_next_job.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["auto", "manual"])
+async def test_shutdown_stops_the_running_job_before_releasing_it(monkeypatch, kind):
+    started, stopped = asyncio.Event(), asyncio.Event()
+    bot = make_worker_bot(wait_until_ready=AsyncMock())
+
+    async def work():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    if kind == "auto":
+        cog = Autosummary(bot, start_polling=False)
+        cog.poller.check_new_videos = AsyncMock()
+        cog.worker.process_due_videos = work
+        loop = cog.poll_loop
+    else:
+        cog = ManualSummary(bot, start_worker=False)
+        cog.process_due_jobs = work
+        loop = cog.worker_loop
+    released = []
+
+    async def release(jobs):
+        released.append((jobs.job_type, jobs.worker_id, loop.get_task().cancelling()))
+
+    monkeypatch.setattr(SummaryJobService, "release_claims", release)
+    loop.start()
+    await asyncio.wait_for(started.wait(), 1)
+
+    await cog.close()
+
+    worker_id = cog.worker.worker_id if kind == "auto" else cog.worker_id
+    assert released == [(kind, worker_id, 1)]
+    await asyncio.wait_for(stopped.wait(), 1)

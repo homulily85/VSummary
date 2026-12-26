@@ -177,3 +177,26 @@ async def test_video_topic_policy_uses_latest_transition_before_publication(data
     ]:
         assert await policy_ignores_video(" SHORTS ", published_at) is expected
     assert not await policy_ignores_video("unknown", ignored_again)
+
+
+@pytest.mark.parametrize("status", [JobStatus.GENERATING, JobStatus.DELIVERING])
+async def test_restarted_worker_continues_a_job_released_at_shutdown(database, status):
+    lease = datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=10)
+
+    async def add(**values):
+        return await manual_job(lease_expires_at=lease, **values).insert()
+
+    running = await add(status=status, claimed_by="old", delivery_chunk_index=1)
+    other_worker = await add(status=status, claimed_by="other")
+    finished = await add(status=JobStatus.COMPLETED, claimed_by="old")
+    restarted = make_manual_worker(worker_id="new")
+    assert await restarted._claim_next_job() is None
+
+    await make_manual_worker(worker_id="old").close()
+
+    claimed = await restarted._claim_next_job()
+    assert (claimed.id, claimed.status) == (running.id, status)
+    assert claimed.delivery_chunk_index == 1
+    assert await restarted._claim_next_job() is None
+    for job in (other_worker, finished):
+        assert (await SummaryJob.get(job.id)).lease_expires_at == lease

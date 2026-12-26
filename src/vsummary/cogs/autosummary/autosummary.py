@@ -44,8 +44,10 @@ class Autosummary(commands.Cog):
         self.poll_loop.cancel()
 
     async def close(self):
-        """Request cancellation of polling during application shutdown."""
+        """Stop polling at shutdown and release the running job for the next start."""
+        # Cancel first, so the worker cannot claim or save anything after the release.
         self.poll_loop.cancel()
+        await self.worker.jobs.release_claims()
 
     async def cog_load(self):
         """Seed the built-in topic policies when Discord loads the cog.

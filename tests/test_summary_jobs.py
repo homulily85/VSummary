@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 from bson import ObjectId
+from pymongo.errors import AutoReconnect
 
 from vsummary.model.channel import JobStatus, SummaryJob
 from vsummary.services import summary_jobs
@@ -259,3 +260,23 @@ async def test_claim_skips_unreadable_jobs(monkeypatch, caplog):
     assert claimed.id == readable["_id"]
     assert f"Skipping unreadable summary job {unreadable['_id']}" in caplog.text
     assert "private title" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", ["error", "hang"])
+async def test_shutdown_continues_when_claims_cannot_be_released(
+    service, monkeypatch, caplog, offline
+):
+    async def update_many(*_):
+        if offline == "error":
+            raise AutoReconnect("offline")
+        await asyncio.Event().wait()
+
+    collection = SimpleNamespace(update_many=update_many)
+    monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda *_: collection)
+    monkeypatch.setattr(summary_jobs, "_RELEASE_TIMEOUT_SECONDS", 0.01)
+
+    async with asyncio.timeout(1):
+        await service.release_claims()
+
+    assert "Could not release running summary jobs" in caplog.text
