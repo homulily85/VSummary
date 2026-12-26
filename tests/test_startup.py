@@ -401,3 +401,13 @@ async def test_bot_reports_a_channel_in_another_server(monkeypatch, caplog):
 
     assert "Auto-summary channel 123 is not in the configured server" in caplog.text
     await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_connects_without_reading_messages(caplog):
+    async with make_bot() as bot:
+        intents = bot.intents
+        assert intents.guilds
+        assert not intents.messages
+        assert not (intents.message_content or intents.members or intents.presences)
+    assert "message content intent" not in caplog.text

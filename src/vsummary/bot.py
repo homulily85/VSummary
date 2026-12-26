@@ -83,10 +83,9 @@ class Bot(commands.Bot):
             discord_log_handler: Optional handler for forwarding log events to Discord.
         """
         intents = discord.Intents.default()
-        intents.message_content = True
-        super().__init__(
-            command_prefix="/", intents=intents, tree_cls=ServerCommandTree
-        )
+        # Slash commands arrive as interactions, so the bot never reads messages.
+        intents.messages = False
+        super().__init__(command_prefix=(), intents=intents, tree_cls=ServerCommandTree)
         self.notebook_client = notebook_client
         self.settings = settings
         self.guild_id = runtime_config(settings).discord_guild_id
