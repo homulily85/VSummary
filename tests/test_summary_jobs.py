@@ -2,12 +2,13 @@
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import discord
 import pytest
+from bson import ObjectId
 
 from vsummary.model.channel import JobStatus, SummaryJob
 from vsummary.services import summary_jobs
@@ -217,3 +218,34 @@ async def test_quota_deferral_saves_only_while_job_is_owned(
     assert update["$set"]["retry_count"] == 99
     assert update["$set"]["status"] == JobStatus.QUEUED
     assert update["$set"]["claimed_by"] is None
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_unreadable_jobs(monkeypatch, caplog):
+    service = SummaryJobService(
+        "manual", "worker", RuntimeConfig(), logging.getLogger()
+    )
+    now = datetime.now(UTC)
+    readable = {
+        "_id": ObjectId(),
+        "job_type": "manual",
+        "video_id": "video",
+        "operation": "topics",
+        "requester_id": 1,
+        "discord_channel_id": 2,
+        "next_attempt_at": now,
+        "status": "generating",
+    }
+    unreadable = {"_id": ObjectId(), "job_type": "manual", "title": ["private title"]}
+    collection = SimpleNamespace(
+        find_one_and_update=AsyncMock(
+            side_effect=[unreadable, readable, None, None, None, None]
+        )
+    )
+    monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda *_: collection)
+
+    claimed = await service.claim_due_jobs()
+
+    assert [job.id for job in claimed] == [readable["_id"]]
+    assert f"Skipping unreadable summary job {unreadable['_id']}" in caplog.text
+    assert "private title" not in caplog.text

@@ -1,5 +1,6 @@
 """Automatic summary polling loop and extension setup."""
 
+import logging
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,8 @@ from vsummary.util.auto_summary_topics import (
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
+
+logger = logging.getLogger(__name__)
 
 
 class Autosummary(commands.Cog):
@@ -54,9 +57,23 @@ class Autosummary(commands.Cog):
 
     @tasks.loop(minutes=POLL_INTERVAL / timedelta(minutes=1))
     async def poll_loop(self):
-        """Scan followed channels and advance due automatic jobs for one poll."""
-        await self.poller.check_new_videos()
-        await self.worker.process_due_videos()
+        """Scan followed channels, then advance due automatic jobs.
+
+        Log a failure in either step and still run the other.
+        """
+        # discord.py ends a loop for good when most errors escape it.
+        try:
+            await self.poller.check_new_videos()
+        except Exception:
+            logger.exception(
+                "Could not check followed channels; trying again at the next poll"
+            )
+        try:
+            await self.worker.process_due_videos()
+        except Exception:
+            logger.exception(
+                "Could not process automatic jobs; trying again at the next poll"
+            )
 
     @poll_loop.before_loop
     async def before_poll_loop(self):

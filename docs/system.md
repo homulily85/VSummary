@@ -156,6 +156,10 @@ automatic request for the same video from building duplicate temporary
 notebooks in one bot process. MongoDB job claims and leases provide durability
 across processes and restarts.
 
+A failed poll, for example while MongoDB is unavailable, is logged and tried again at
+the next one: 10 seconds later for manual jobs and 30 minutes later for automatic
+jobs. A saved job that cannot be read is logged and skipped, so other jobs still run.
+
 Transient source and Discord delivery failures use exponential delays of 1, 2,
 4, 8, and so on hours by default. The `retries` configuration section controls
 source/delivery limits, initial delay, and multiplier. A malformed NotebookLM topic response

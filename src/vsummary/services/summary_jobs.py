@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from logging import Logger
 from typing import Literal
 
+from pydantic import ValidationError
 from pymongo import ReturnDocument
 
 from vsummary.model.channel import JobStatus, SummaryJob
@@ -59,7 +60,8 @@ class SummaryJobService:
     async def claim_due_jobs(self) -> list[SummaryJob]:
         """Claim due jobs and reclaim active jobs with missing or expired leases.
 
-        Each claim updates one MongoDB record atomically.
+        Each claim updates one MongoDB record atomically. Log and skip records that
+        cannot be read, so they do not block other jobs.
 
         Returns:
             Validated records for jobs claimed by this worker. Queued jobs enter
@@ -67,7 +69,6 @@ class SummaryJobService:
 
         Raises:
             pymongo.errors.PyMongoError: If a MongoDB claim operation fails.
-            pydantic.ValidationError: If a claimed document fails model validation.
         """
         now = datetime.now(UTC)
         claimed: list[SummaryJob] = []
@@ -101,7 +102,19 @@ class SummaryJobService:
                 )
                 if record is None:
                     break
-                claimed.append(SummaryJob.model_validate(record))
+                try:
+                    claimed.append(SummaryJob.model_validate(record))
+                except ValidationError as exc:
+                    # The claim keeps the record out of this loop until it expires.
+                    fields = {
+                        ".".join(map(str, error["loc"])) or "job"
+                        for error in exc.errors()
+                    }
+                    self.logger.error(
+                        "Skipping unreadable summary job %s; invalid fields: %s",
+                        record["_id"],
+                        ", ".join(sorted(fields)),
+                    )
         return claimed
 
     async def save_owned(self, job: SummaryJob) -> bool:

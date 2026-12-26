@@ -121,8 +121,14 @@ class ManualSummary(commands.Cog):
 
     @tasks.loop(seconds=10)
     async def worker_loop(self):
-        """Run one poll of the durable manual-job queue."""
-        await self.process_due_jobs()
+        """Run one poll of the durable manual-job queue, logging any failure."""
+        # discord.py ends a loop for good when most errors escape it.
+        try:
+            await self.process_due_jobs()
+        except Exception:
+            logger.exception(
+                "Could not process manual jobs; trying again at the next poll"
+            )
 
     @worker_loop.before_loop
     async def before_worker_loop(self):
@@ -194,7 +200,6 @@ class ManualSummary(commands.Cog):
 
         Raises:
             pymongo.errors.PyMongoError: If claiming due jobs fails.
-            pydantic.ValidationError: If a claimed job fails model validation.
         """
         for job in await self._claim_due_jobs():
             try:
@@ -213,7 +218,6 @@ class ManualSummary(commands.Cog):
 
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
-            pydantic.ValidationError: If a claimed job fails model validation.
         """
         return await self.jobs.claim_due_jobs()
 

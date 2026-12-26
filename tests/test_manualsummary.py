@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 from discord_fakes import make_text_channel, reload_job
+from pymongo.errors import AutoReconnect
 from workers import make_manual_worker
 
 import vsummary.cogs.manualsummary.manualsummary as manualsummary_module
@@ -1025,3 +1026,29 @@ async def test_lost_lease_after_posting_the_card_stops_delivery(monkeypatch):
     assert not await cog._deliver(job)
 
     message.create_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [AutoReconnect("offline"), ValueError("bad record")])
+async def test_manual_loop_survives_errors(caplog, error):
+    polled_again = asyncio.Event()
+    outcomes = iter([error, None])
+
+    async def claim():
+        outcome = next(outcomes, None)
+        if outcome is not None:
+            raise outcome
+        polled_again.set()
+        return []
+
+    cog = make_manual_worker(wait_until_ready=AsyncMock())
+    cog._claim_due_jobs = claim
+    cog.worker_loop.change_interval(seconds=0)
+    cog.worker_loop.start()
+    try:
+        await asyncio.wait_for(polled_again.wait(), 1)
+        assert cog.worker_loop.is_running()
+    finally:
+        cog.worker_loop.cancel()
+
+    assert "Could not process manual jobs; trying again at the next poll" in caplog.text

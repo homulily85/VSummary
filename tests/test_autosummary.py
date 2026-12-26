@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from discord_fakes import FakeChannelTarget, FakeInteraction
+from pymongo.errors import AutoReconnect
 from summary_fakes import (
     VIDEO_ID,
     FakeFollowedChannel,
@@ -703,3 +704,35 @@ async def test_other_poll_failures_are_retried_at_the_next_poll(monkeypatch):
     await run_polls(monkeypatch, poller, 5)
 
     assert polls["UC1"] == [0, 1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [AutoReconnect("offline"), ValueError("bad record")])
+async def test_poll_loop_survives_errors_in_either_step(caplog, error):
+    polled_again = asyncio.Event()
+    outcomes = iter([error, None])
+
+    async def process():
+        outcome = next(outcomes, None)
+        if outcome is not None:
+            raise outcome
+        polled_again.set()
+
+    cog = Autosummary(
+        make_worker_bot(wait_until_ready=AsyncMock()), start_polling=False
+    )
+    cog.poller.check_new_videos = AsyncMock(side_effect=error)
+    cog.worker.process_due_videos = AsyncMock(side_effect=process)
+    cog.poll_loop.change_interval(seconds=0)
+    cog.poll_loop.start()
+    try:
+        await asyncio.wait_for(polled_again.wait(), 1)
+        assert cog.poll_loop.is_running()
+    finally:
+        cog.poll_loop.cancel()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert (
+        "Could not check followed channels; trying again at the next poll" in messages
+    )
+    assert "Could not process automatic jobs; trying again at the next poll" in messages

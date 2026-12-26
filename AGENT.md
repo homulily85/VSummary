@@ -175,6 +175,8 @@ Notes for agents:
   `ready_to_deliver`, `delivering`, `completed`, `failed`, and `cancelled`. Generation
   output is persisted before Discord delivery so delivery retries do not
   regenerate NotebookLM output.
+- Catch and log errors inside every `tasks.loop` body. discord.py stops a loop
+  permanently when an error such as `PyMongoError` escapes it.
 - `SummaryJob` claims have a lease. Keep `claimed_by` checks on every worker
   write and checkpoint Discord chunk delivery before attempting later chunks.
 - `util/youtube.py` is YouTube-only. Use `util/video.py` for the

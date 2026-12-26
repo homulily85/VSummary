@@ -79,7 +79,6 @@ class AutoSummaryWorker:
 
         Raises:
             pymongo.errors.PyMongoError: If claiming due jobs fails.
-            pydantic.ValidationError: If a claimed job fails model validation.
         """
         if await self._get_auto_summary_channel() is None:
             return
@@ -102,7 +101,6 @@ class AutoSummaryWorker:
 
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
-            pydantic.ValidationError: If a claimed job fails model validation.
         """
         return await self.jobs.claim_due_jobs()
 
