@@ -29,7 +29,7 @@ from vsummary.services.result_cards import (
     video_url,
 )
 from vsummary.services.summary_jobs import SummaryJobService
-from vsummary.services.summary_retry import delivery_failure, source_failure
+from vsummary.services.summary_retry import source_failure
 from vsummary.settings import RuntimeConfig, Settings, runtime_config
 from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited
 from vsummary.util.generic_media import (
@@ -266,7 +266,7 @@ class ManualSummary(commands.Cog):
         if use_youtube_audio and not self.config.youtube_yt_dlp_fallback_enabled:
             job.last_error = "YouTube audio fallback is disabled."
             self.jobs.prepare_failure(job, job.last_error)
-            self._release(job)
+            self.jobs.release(job)
             await self._save(job)
             return
         generation_options = {"config": self.config}
@@ -506,33 +506,8 @@ class ManualSummary(commands.Cog):
             self.jobs.prepare_failure(
                 job, f"Could not summarize the requested media: {str(exc)[:1500]}"
             )
-        self._release(job)
+        self.jobs.release(job)
         return await self._save(job)
-
-    async def _delivery_failure(self, job, exc):
-        """Record a delivery failure and save the updated state after releasing the lease.
-
-        Args:
-            job: Manual job with saved delivery progress.
-            exc: Exception from the delivery attempt.
-
-        Returns:
-            Whether the resulting job state was saved while still owned.
-
-        Raises:
-            pymongo.errors.PyMongoError: If the save fails.
-        """
-        delivery_failure(job, exc, self.config)
-        self._release(job)
-        return await self._save(job)
-
-    def _release(self, job):
-        """Clear the in-memory claim on a manual job.
-
-        Args:
-            job: Job whose lease fields should be cleared.
-        """
-        SummaryJobService.release(job)
 
     @staticmethod
     def _stored_metadata(job: SummaryJob) -> VideoMetadata | None:

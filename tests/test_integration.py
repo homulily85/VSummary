@@ -2980,18 +2980,6 @@ async def test_autosummary_channel_lookup_skips_missing_or_invalid_configuration
 
 
 @pytest.mark.asyncio
-async def test_autosummary_sends_long_summaries_in_discord_sized_chunks():
-    target = FakeChannelTarget()
-    cog = make_autosummary()
-    text = "a" * 2000 + "\n" + "b" * 100
-
-    await cog._send_to_channel(target, text)
-
-    assert [len(message) for message in target.messages] == [2000, 100]
-    assert "".join(target.messages) == text.replace("\n", "")
-
-
-@pytest.mark.asyncio
 async def test_startup_requires_all_credentials(monkeypatch, caplog, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main_module, "load_dotenv", lambda: None)

@@ -26,8 +26,8 @@ Discord command or Holodex poll
 `main.py` manages application startup and shutdown. It loads validated settings,
 configures logging, opens MongoDB, registers Beanie documents, opens the
 authenticated NotebookLM client, and starts `Bot`. `Bot` loads
-the ping, manual-summary, slash-command, and auto-summary cogs. It also holds shared services that cogs
-use: the NotebookLM client, settings, per-video coordinator, and Discord send
+the version, quota, manual-summary, slash-command, and auto-summary cogs. It also
+holds shared services that cogs use: the NotebookLM client, settings, per-video coordinator, and Discord send
 rate limiter.
 
 Each bot serves one server, set by `discord.guild_id`. `Bot.setup_hook` registers the

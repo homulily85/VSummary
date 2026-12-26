@@ -127,7 +127,7 @@ def test_nonsecret_environment_values_are_ignored():
         "SUMMARY_OUTPUT_LANGUAGE": "Vietnamese",
     }
     assert Settings.from_mapping(values) == Settings.from_mapping(SECRETS)
-    assert settings_module.configured_auto_summary_channel_id() is None
+    assert settings_module.runtime_config().auto_summary_channel_id is None
 
 
 def test_default_config_is_optional_but_explicit_missing_path_fails(

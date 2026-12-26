@@ -75,7 +75,7 @@ Rules of thumb:
 |-----------------------|-----------------|
 | Discord bot framework | `discord.py`    |
 | NotebookLM automation | `notebooklm-py` |
-| Persistence / ODM     | `beanie` (MongoDB, async, built on Motor + Pydantic) |
+| Persistence / ODM     | `beanie` (MongoDB, async, built on PyMongo + Pydantic) |
 | Config / secrets      | `python-dotenv` |
 | Linting               | `ruff`          |
 | Git hooks             | `pre-commit`    |
@@ -86,34 +86,47 @@ Rules of thumb:
 src/vsummary/
 ├── main.py              # process entry point; loads settings and owns resources
 ├── settings.py          # validated runtime configuration and .env loading
-├── bot.py               # Bot subclass, dependency injection, cog loading, shutdown
-├── cogs/                # Discord adapters and slash-command handlers
+├── logging.py           # console, file, and queued Discord logging
+├── bot.py               # Bot subclass, server lock, cog loading, shutdown
+├── cogs/                # Discord adapters and workers
 │   ├── misc/
 │   │   ├── quota.py     # reports the active NotebookLM account's quota
 │   │   └── version.py   # reports the running bot version
 │   ├── summarizer/
-│   │   └── summarizer.py# /topics and /detail commands plus interactive topic UI
+│   │   └── summarizer.py # /topics, /detail, /queue, /canceljob, /deletecache
+│   ├── manualsummary/
+│   │   └── manualsummary.py # worker for queued /topics and /detail jobs
 │   └── autosummary/
-│       └── autosummary.py # channel commands and durable Holodex polling workflow
+│       └── autosummary.py # channel and topic commands, Holodex polling, worker
 ├── model/
 │   ├── video.py          # Topic and VideoSummary documents
-│   └── channel.py        # FollowedChannel, SummaryJob, and job-state models
+│   └── channel.py        # FollowedChannel, SummaryJob, and topic policy documents
+├── services/
+│   ├── notebook_quota.py # quota checks and deferral
+│   ├── result_cards.py   # result embeds and threads
+│   ├── summary_jobs.py   # job leases, ownership, and resumable delivery
+│   └── summary_retry.py  # retry state after generation or delivery failures
 └── util/
-    ├── discord.py         # Discord message chunking within the 2,000-character limit
-    ├── holodex.py         # typed Holodex client/gateway, retries, and response parsing
+    ├── audio.py           # shared yt-dlp options and upload size limit
+    ├── auto_summary_topics.py # effective-dated ignored-topic policies
+    ├── discord.py         # message chunking and the shared send rate limiter
+    ├── generic_media.py   # generic public media checks and audio
+    ├── holodex.py         # typed Holodex client, retries, and response parsing
+    ├── permissions.py     # required Discord permissions and server check
     ├── summarizer.py      # NotebookLM summary service and topic-detail workflow
+    ├── twitch.py          # Twitch VOD audio
     ├── video.py           # source-agnostic VideoRef parsing and URL construction
+    ├── video_cache.py     # cached summary deletion
+    ├── video_metadata.py  # display titles and channel names
+    ├── video_work.py      # per-video locking
+    ├── x_space.py         # X Space resolution and audio
     └── youtube.py         # YouTube URL/ID normalization and validation
 
-tests/
-├── test_formatting.py       # Discord message chunking
-├── test_holodex.py          # Holodex client contracts and retry behavior
+tests/                     # focused files are named after the module they cover
+├── discord_fakes.py         # shared Discord fakes
 ├── test_integration.py      # mixed Discord, NotebookLM, and autosummary coverage
-├── test_models.py           # model fields, defaults, validation, states, and indexes
-├── test_settings.py         # settings parsing and validation
-├── test_video.py            # source-agnostic VideoRef behavior
-├── test_workflow_state.py   # autosummary generation/delivery state transitions
-└── test_youtube.py          # YouTube parsing and validation
+├── test_mongo.py            # needs MONGODB_TEST_URI; skipped otherwise
+└── test_workflow_state.py   # autosummary generation/delivery state transitions
 ```
 
 Notes for agents:
@@ -127,8 +140,8 @@ Notes for agents:
 - New Discord features should be added as new cogs under `src/vsummary/cogs/`
   and registered/loaded in `bot.py`.
 - Data models backed by MongoDB go in `src/vsummary/model/` as Beanie
-  `Document` subclasses. `main.py` registers `FollowedChannel`, `SummaryJob`,
-  and `VideoSummary` with `beanie.init_beanie(...)` during startup.
+  `Document` subclasses. `main.py` registers `FollowedChannel`,
+  `AutoSummaryTopicPolicy`, `SummaryJob`, and `VideoSummary` with `beanie.init_beanie(...)` during startup.
 - Canonical collections are `FollowedChannel`, `SummaryJob`, `VideoSummary`,
   and `AutoSummaryTopicPolicy`. No compatibility model aliases remain.
 - `SummaryJob.job_type` is required (`auto` or `manual`). Auto jobs use
@@ -148,7 +161,7 @@ Notes for agents:
   existing Space resolution and generic-media fallback. Replies are ephemeral
   and use the shared Discord rate limiter; access follows topic-policy commands.
 - `SummaryJob` uses `JobStatus` values `queued`, `generating`,
-  `ready_to_deliver`, `delivering`, `completed`, and `failed`. Generation
+  `ready_to_deliver`, `delivering`, `completed`, `failed`, and `cancelled`. Generation
   output is persisted before Discord delivery so delivery retries do not
   regenerate NotebookLM output.
 - `SummaryJob` claims have a lease. Keep `claimed_by` checks on every worker

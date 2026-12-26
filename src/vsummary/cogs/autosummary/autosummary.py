@@ -24,11 +24,9 @@ from vsummary.services.result_cards import (
     send_detail_card,
 )
 from vsummary.services.summary_jobs import SummaryJobService
-from vsummary.services.summary_retry import delivery_failure, source_failure
+from vsummary.services.summary_retry import source_failure
 from vsummary.settings import (
     RuntimeConfig,
-    SettingsError,
-    configured_auto_summary_channel_id,
     runtime_config,
 )
 from vsummary.util.auto_summary_topics import (
@@ -140,7 +138,11 @@ class Autosummary(commands.Cog):
         channels = await FollowedChannel.find().to_list()
         for channel in channels:
             try:
-                videos = await self._get_new_channel_videos(channel)
+                videos = await self.holodex.fetch_channel_videos_since(
+                    channel.channel_id,
+                    channel.added_at,
+                    page_size=HOLODEX_PAGE_SIZE,
+                )
                 for video in videos:
                     if video.available_at <= channel.added_at:
                         log_event(
@@ -161,27 +163,8 @@ class Autosummary(commands.Cog):
                     extra={"context": {"channel_id": channel.channel_id}},
                 )
 
-    async def _get_new_channel_videos(self, channel) -> list[HolodexVideo]:
-        """Fetch past streams published after the subscription began.
-
-        Args:
-            channel: Followed channel providing the Holodex ID and publication cutoff.
-
-        Returns:
-            Past streams strictly newer than the cutoff in Holodex order.
-
-        Raises:
-            TransientHolodexError: If a request exhausts its retries.
-            PermanentHolodexError: If Holodex rejects a request or returns invalid data.
-        """
-        return await self.holodex.fetch_channel_videos_since(
-            channel.channel_id,
-            channel.added_at,
-            page_size=HOLODEX_PAGE_SIZE,
-        )
-
     async def _enqueue_new_video(self, video: HolodexVideo, channel):
-        """Queue a stream if its publication time and topic meet the subscription policy.
+        """Queue a stream unless its topic is ignored.
 
         Schedule eligible streams no earlier than their estimated end time plus the
         transcript delay. Treat existing jobs and concurrent duplicate inserts as
@@ -195,17 +178,6 @@ class Autosummary(commands.Cog):
             ValueError: If the topic ID is blank or its publication timestamp is naive.
             pymongo.errors.PyMongoError: If a policy read or job read or write fails.
         """
-        if video.available_at <= channel.added_at:
-            log_event(
-                logger,
-                logging.INFO,
-                "Skipping video %s released before channel %s was added.",
-                video.video_id,
-                channel.channel_id,
-                video_id=video.video_id,
-                channel_id=channel.channel_id,
-            )
-            return
         if video.topic_id is not None and await policy_ignores_video(
             video.topic_id,
             video.available_at,
@@ -346,7 +318,7 @@ class Autosummary(commands.Cog):
             if use_youtube_audio and not self.config.youtube_yt_dlp_fallback_enabled:
                 job.last_error = "YouTube audio fallback is disabled."
                 self.jobs.prepare_failure(job, self._failure_message(job))
-                self._release_lease(job)
+                self.jobs.release(job)
                 await self._save_item(job)
                 return False
             generation_options = (
@@ -373,9 +345,9 @@ class Autosummary(commands.Cog):
                     topic_id,
                     job.available_at,
                 ):
-                    self._set_status(job, JobStatus.CANCELLED)
+                    job.status = JobStatus.CANCELLED
                     job.last_error = None
-                    self._release_lease(job)
+                    self.jobs.release(job)
                     saved = await self._save_item(job)
                     if saved:
                         log_event(
@@ -433,7 +405,7 @@ class Autosummary(commands.Cog):
                 return False
 
         job.generated_at = datetime.now(UTC)
-        self._set_status(job, JobStatus.READY_TO_DELIVER)
+        job.status = JobStatus.READY_TO_DELIVER
         job.last_error = None
         saved = await self._save_item(job)
         if saved:
@@ -574,24 +546,7 @@ class Autosummary(commands.Cog):
         )
         if terminal:
             self.jobs.prepare_failure(job, self._failure_message(job))
-        self._release_lease(job)
-        return await self._save_item(job)
-
-    async def _handle_delivery_error(self, job, exc):
-        """Record a delivery failure and save the job after releasing its lease.
-
-        Args:
-            job: Automatic job with saved delivery progress.
-            exc: Exception from the delivery attempt.
-
-        Returns:
-            Whether the resulting job state was saved while still owned.
-
-        Raises:
-            pymongo.errors.PyMongoError: If the save fails.
-        """
-        delivery_failure(job, exc, self.config)
-        self._release_lease(job)
+        self.jobs.release(job)
         return await self._save_item(job)
 
     def _failure_message(self, job: SummaryJob):
@@ -631,11 +586,7 @@ class Autosummary(commands.Cog):
             Cached channel, or ``None`` when the destination is unavailable,
                 unconfigured, in another server, or lacks a required permission.
         """
-        try:
-            channel_id = configured_auto_summary_channel_id(self.settings)
-        except SettingsError:
-            logger.error("discord.auto_summary_channel_id is not a valid integer.")
-            return None
+        channel_id = runtime_config(self.settings).auto_summary_channel_id
         if channel_id is None:
             logger.error(
                 "discord.auto_summary_channel_id is not set; pausing auto-summary jobs."
@@ -677,19 +628,6 @@ class Autosummary(commands.Cog):
             return None
         return channel
 
-    async def _send_to_channel(self, channel, text: str):
-        """Split and send a Discord message through the shared rate limiter.
-
-        Args:
-            channel: Discord destination with an asynchronous send method.
-            text: Unsplit message body.
-
-        Raises:
-            discord.HTTPException: If Discord cannot send a chunk.
-        """
-        for chunk in split_message(text):
-            await send_limited(self.bot, channel.send, chunk)
-
     @staticmethod
     def _job_context(job: SummaryJob, **additional) -> dict[str, object]:
         """Build structured context for job-related logs.
@@ -714,15 +652,6 @@ class Autosummary(commands.Cog):
             context["job_status"] = status.value
         context.update(additional)
         return context
-
-    @staticmethod
-    def _release_lease(job):
-        """Clear the in-memory claim on an automatic job.
-
-        Args:
-            job: Job whose lease fields should be cleared.
-        """
-        SummaryJobService.release(job)
 
     async def _save_item(self, job):
         """Persist the job through the automatic worker's ownership filter.
@@ -755,16 +684,6 @@ class Autosummary(commands.Cog):
         if isinstance(detail, Topic):
             return detail
         return Topic(name=detail["topic_name"], detail=detail.get("detail"))
-
-    @staticmethod
-    def _set_status(job: SummaryJob, status: JobStatus):
-        """Set the durable job's lifecycle state in memory.
-
-        Args:
-            job: Job to update.
-            status: New generation or delivery state.
-        """
-        job.status = status
 
     @app_commands.command(
         name="addignoredtopic",

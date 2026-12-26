@@ -10,16 +10,12 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 import yt_dlp
 
 from vsummary.util.audio import MAX_AUDIO_BYTES, audio_options
-
-if TYPE_CHECKING:
-    from vsummary.util.video import VideoRef
-
+from vsummary.util.video import VideoRef
 
 logger = logging.getLogger(__name__)
 _X_HOSTS = {
@@ -116,7 +112,7 @@ def parse_x_space_input(value: str) -> XSpaceInput | None:
     return None
 
 
-async def resolve_parsed_x_space(x_input: XSpaceInput) -> "VideoRef":
+async def resolve_parsed_x_space(x_input: XSpaceInput) -> VideoRef:
     """Resolve a recognized X link to a playable Space replay.
 
     Args:
@@ -169,7 +165,7 @@ def _extract_x_space_info(url: str) -> dict:
     return info
 
 
-def _ref_from_info(info: dict, input_kind: XSpaceInputKind) -> "VideoRef":
+def _ref_from_info(info: dict, input_kind: XSpaceInputKind) -> VideoRef:
     """Validate Space metadata and build its replay reference.
 
     Args:
@@ -198,8 +194,6 @@ def _ref_from_info(info: dict, input_kind: XSpaceInputKind) -> "VideoRef":
         )
 
     _require_archived_replay(info)
-    from vsummary.util.video import VideoRef
-
     return VideoRef(source="x_space", video_id=space_id)
 
 
@@ -316,7 +310,7 @@ def _download(url: str, directory: str) -> Path:
 
 
 @asynccontextmanager
-async def download_x_space_audio(ref: "VideoRef") -> AsyncIterator[Path]:
+async def download_x_space_audio(ref: VideoRef) -> AsyncIterator[Path]:
     """Prepare replay audio for an archived Space in a temporary directory.
 
     Args:
