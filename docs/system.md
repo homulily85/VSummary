@@ -48,7 +48,7 @@ so the worker can download audio after a restart. The
 command writes a manual `SummaryJob` and returns immediately so Discord does not
 time out while NotebookLM is working.
 
-The manual worker runs every ten seconds. It atomically claims due jobs,
+The manual worker runs every ten seconds. It atomically claims one due job at a time,
 generates topic output or details, persists Discord-sized delivery chunks, and
 then sends the chunks to the original request channel. A failed send keeps the
 generated chunks and the confirmed chunk index, so the next delivery attempt
@@ -68,7 +68,7 @@ If Holodex fails for a channel, the poller skips that channel for 30 minutes, th
 the next successful poll finds every stream missed in between. A restart clears the
 delays.
 
-The poller claims automatic jobs atomically, renews their lease while working,
+The worker claims automatic jobs atomically, one at a time, renews the lease while working,
 refreshes each video's Holodex topic before generation, and cancels the job
 without posting when the topic is ignored under the policy effective at the
 video's publication time. If the lookup fails or Holodex has no topic, the bot
@@ -155,6 +155,10 @@ for one normalized `(source, video_id)` pair. It prevents a manual and an
 automatic request for the same video from building duplicate temporary
 notebooks in one bot process. MongoDB job claims and leases provide durability
 across processes and restarts.
+
+Each worker finishes one job before claiming the next, so waiting jobs stay `queued`
+and can still be cancelled. Saved results are posted first; then the job that has been
+due longest runs next.
 
 A failed poll, for example while MongoDB is unavailable, is logged and tried again at
 the next one: 10 seconds later for manual jobs and 30 minutes later for automatic

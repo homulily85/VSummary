@@ -194,14 +194,14 @@ class ManualSummary(commands.Cog):
         return job
 
     async def process_due_jobs(self):
-        """Claim due manual jobs and advance each independently.
+        """Claim and advance due manual jobs one at a time.
 
-        Log per-job failures and continue with the remaining claimed jobs.
+        A job stays queued until its turn. Log per-job failures and continue.
 
         Raises:
             pymongo.errors.PyMongoError: If claiming due jobs fails.
         """
-        for job in await self._claim_due_jobs():
+        while (job := await self._claim_next_job()) is not None:
             try:
                 await self._process(job)
             except Exception:
@@ -210,16 +210,16 @@ class ManualSummary(commands.Cog):
                     extra={"context": {"job_id": str(job.id)}},
                 )
 
-    async def _claim_due_jobs(self):
-        """Claim due manual jobs and reclaim work with an expired or absent lease.
+    async def _claim_next_job(self):
+        """Claim the next manual job, including one with an expired or absent lease.
 
         Returns:
-            Claimed jobs to generate or deliver.
+            Claimed job to generate or deliver, or ``None`` if none is due.
 
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
         """
-        return await self.jobs.claim_due_jobs()
+        return await self.jobs.claim_next_job()
 
     async def _process(self, job):
         """Advance one manual job under a renewable lease.

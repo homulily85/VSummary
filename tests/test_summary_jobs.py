@@ -37,17 +37,29 @@ async def test_claim_queries_recover_missing_leases_and_isolate_job_types(
 ):
     collection = SimpleNamespace(find_one_and_update=AsyncMock(return_value=None))
     monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda: collection)
-    assert await service.claim_due_jobs() == []
+    assert await service.claim_next_job() is None
     calls = collection.find_one_and_update.call_args_list
-    assert len(calls) == 4
+    # Saved results are posted before new work is generated.
+    assert [
+        (
+            [option["status"] for option in call.args[0]["$or"]],
+            call.args[1]["$set"]["status"],
+        )
+        for call in calls
+    ] == [
+        (["ready_to_deliver", "delivering"], "delivering"),
+        (["queued", "generating"], "generating"),
+    ]
     for call in calls:
         assert call.args[0]["job_type"] == service.job_type
+        assert call.kwargs["sort"][0] == ("next_attempt_at", 1)
         claim = call.args[1]["$set"]
         assert claim["claimed_by"] == "worker"
         assert claim["lease_expires_at"] - claim["claimed_at"] == timedelta(seconds=900)
-    for call in calls[2:]:
-        assert {"lease_expires_at": None} in call.args[0]["$or"]
-        assert {"lease_expires_at": {"$exists": False}} in call.args[0]["$or"]
+        waiting, active = call.args[0]["$or"]
+        assert waiting["next_attempt_at"] == {"$lte": claim["claimed_at"]}
+        assert {"lease_expires_at": None} in active["$or"]
+        assert {"lease_expires_at": {"$exists": False}} in active["$or"]
 
 
 @pytest.mark.asyncio
@@ -238,14 +250,12 @@ async def test_claim_skips_unreadable_jobs(monkeypatch, caplog):
     }
     unreadable = {"_id": ObjectId(), "job_type": "manual", "title": ["private title"]}
     collection = SimpleNamespace(
-        find_one_and_update=AsyncMock(
-            side_effect=[unreadable, readable, None, None, None, None]
-        )
+        find_one_and_update=AsyncMock(side_effect=[unreadable, readable])
     )
     monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda *_: collection)
 
-    claimed = await service.claim_due_jobs()
+    claimed = await service.claim_next_job()
 
-    assert [job.id for job in claimed] == [readable["_id"]]
+    assert claimed.id == readable["_id"]
     assert f"Skipping unreadable summary job {unreadable['_id']}" in caplog.text
     assert "private title" not in caplog.text

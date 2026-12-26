@@ -73,17 +73,18 @@ class AutoSummaryWorker:
         return runtime_config(self.settings)
 
     async def process_due_videos(self):
-        """Advance due automatic jobs when the delivery channel is available.
+        """Claim and advance due automatic jobs one at a time.
 
-        Log failures from individual jobs and continue processing the rest.
+        Stop when the delivery channel is unavailable. A job stays queued until its
+        turn. Log failures from individual jobs and continue.
 
         Raises:
             pymongo.errors.PyMongoError: If claiming due jobs fails.
         """
-        if await self._get_auto_summary_channel() is None:
-            return
-        due = await self._claim_due_jobs()
-        for job in due:
+        while await self._get_auto_summary_channel() is not None:
+            job = await self._claim_next_job()
+            if job is None:
+                return
             try:
                 await self._process_pending_video(job)
             except Exception:
@@ -93,16 +94,16 @@ class AutoSummaryWorker:
                     extra={"context": self._job_context(job)},
                 )
 
-    async def _claim_due_jobs(self):
-        """Claim due automatic jobs and reclaim active work with missing or expired leases.
+    async def _claim_next_job(self):
+        """Claim the next automatic job, including one with a missing or expired lease.
 
         Returns:
-            Claimed jobs to generate or deliver.
+            Claimed job to generate or deliver, or ``None`` if none is due.
 
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
         """
-        return await self.jobs.claim_due_jobs()
+        return await self.jobs.claim_next_job()
 
     async def _process_pending_video(self, job):
         """Advance one automatic job under a renewable lease.

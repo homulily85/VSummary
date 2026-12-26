@@ -1039,10 +1039,9 @@ async def test_manual_loop_survives_errors(caplog, error):
         if outcome is not None:
             raise outcome
         polled_again.set()
-        return []
 
     cog = make_manual_worker(wait_until_ready=AsyncMock())
-    cog._claim_due_jobs = claim
+    cog._claim_next_job = claim
     cog.worker_loop.change_interval(seconds=0)
     cog.worker_loop.start()
     try:
@@ -1052,3 +1051,33 @@ async def test_manual_loop_survives_errors(caplog, error):
         cog.worker_loop.cancel()
 
     assert "Could not process manual jobs; trying again at the next poll" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_manual_worker_claims_the_next_job_after_finishing_one():
+    events = []
+    jobs = iter([SimpleNamespace(id="first"), SimpleNamespace(id="second")])
+
+    async def claim():
+        job = next(jobs, None)
+        events.append(f"claim {job.id if job else None}")
+        return job
+
+    async def process(job):
+        events.append(f"process {job.id}")
+        if job.id == "first":
+            raise RuntimeError("one job crashed")
+
+    cog = make_manual_worker()
+    cog._claim_next_job = claim
+    cog._process = process
+
+    await cog.process_due_jobs()
+
+    assert events == [
+        "claim first",
+        "process first",
+        "claim second",
+        "process second",
+        "claim None",
+    ]

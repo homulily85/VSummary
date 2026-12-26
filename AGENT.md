@@ -340,7 +340,8 @@ Key points an agent should know before touching `util/summarizer.py`:
   `defer()` and each follow-up or `send_message()` call, including error replies.
   Only the `/topics` and `/detail` job output, which the `ManualSummary` worker
   sends to the channel, is public.
-- `AutoSummaryWorker` claims due jobs atomically before processing them. Keep
+- Both workers claim one job atomically, finish it, then claim the next. Do not claim
+  jobs in batches: a waiting job must stay `queued` so it can be cancelled. Keep
   generation and Discord delivery as separate retryable phases, and preserve
   the persisted summary payload across delivery failures.
 - `/topics`, `/detail` and automatic results are embeds built and sent by

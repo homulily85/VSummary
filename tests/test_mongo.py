@@ -82,19 +82,52 @@ async def test_workers_claim_only_their_job_type(database):
     ).insert()
     auto_worker = make_auto_worker(worker_id="auto-worker")
     manual_worker = make_manual_worker(worker_id="manual-worker")
-    claimed_auto = await auto_worker._claim_due_jobs()
-    assert [job.id for job in claimed_auto] == [auto.id]
-    claimed_manual = await manual_worker._claim_due_jobs()
-    assert [job.id for job in claimed_manual] == [manual.id]
-    assert claimed_manual[0].delivery_chunks == ["saved"]
+    claimed_auto = await auto_worker._claim_next_job()
+    assert claimed_auto.id == auto.id
+    claimed_manual = await manual_worker._claim_next_job()
+    assert claimed_manual.id == manual.id
+    assert claimed_manual.delivery_chunks == ["saved"]
     await database.SummaryJob.update_one(
         {"_id": auto.id}, {"$set": {"claimed_by": "new-worker"}}
     )
-    assert not await auto_worker._save_item(claimed_auto[0])
+    assert not await auto_worker._save_item(claimed_auto)
     await database.SummaryJob.update_one(
         {"_id": manual.id}, {"$set": {"claimed_by": "new-worker"}}
     )
-    assert not await manual_worker._save(claimed_manual[0])
+    assert not await manual_worker._save(claimed_manual)
+
+
+async def test_worker_claims_each_job_only_when_it_can_start(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    async def add(minutes_due, **values):
+        job = manual_job(**values)
+        job.next_attempt_at = now - timedelta(minutes=minutes_due)
+        return await job.insert()
+
+    newer = await add(1)
+    cancelled = await add(2)
+    older = await add(3)
+    crashed = await add(
+        4, status=JobStatus.GENERATING, lease_expires_at=now - timedelta(minutes=1)
+    )
+    ready = await add(0, status=JobStatus.READY_TO_DELIVER)
+    await add(-60)
+    worker = make_manual_worker()
+    processed = []
+
+    async def process(job):
+        """Leave each job claimed, and cancel a waiting one during the first."""
+        active = await SummaryJob.find({"claimed_by": worker.worker_id}).to_list()
+        assert {item.id for item in active} == {*processed, job.id}
+        if not processed:
+            await cancelled.set({"status": JobStatus.CANCELLED})
+        processed.append(job.id)
+
+    worker._process = process
+    await worker.process_due_jobs()
+
+    assert processed == [ready.id, crashed.id, older.id, newer.id]
 
 
 async def test_ignored_topics_use_latest_policy_per_topic(database):

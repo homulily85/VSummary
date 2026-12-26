@@ -27,12 +27,12 @@ async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
         settings=SimpleNamespace(auto_summary_channel_id=channel_id),
     )
     job = object()
-    cog._claim_due_jobs = AsyncMock(return_value=[job])
+    cog._claim_next_job = AsyncMock(side_effect=[job, None])
     cog._process_pending_video = AsyncMock()
 
     await cog.process_due_videos()
 
-    cog._claim_due_jobs.assert_not_awaited()
+    cog._claim_next_job.assert_not_awaited()
     cog._process_pending_video.assert_not_awaited()
 
     cog.settings.auto_summary_channel_id = 123
@@ -40,7 +40,7 @@ async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
 
     await cog.process_due_videos()
 
-    cog._claim_due_jobs.assert_awaited_once()
+    assert cog._claim_next_job.await_count == 2
     cog._process_pending_video.assert_awaited_once_with(job)
 
 
@@ -318,7 +318,7 @@ async def test_delivery_failure_keeps_persisted_summary_and_does_not_regenerate(
 
 
 @pytest.mark.asyncio
-async def test_claim_due_jobs_uses_current_beanie_collection_api(monkeypatch):
+async def test_claim_next_job_uses_current_beanie_collection_api(monkeypatch):
     record = {
         "job_type": "auto",
         "video_id": "video",
@@ -332,7 +332,7 @@ async def test_claim_due_jobs_uses_current_beanie_collection_api(monkeypatch):
         "claimed_at": datetime.now(UTC),
     }
     collection = SimpleNamespace(
-        find_one_and_update=AsyncMock(side_effect=[record, None, None, None, None])
+        find_one_and_update=AsyncMock(side_effect=[None, record])
     )
     monkeypatch.setattr(
         SummaryJob,
@@ -342,15 +342,14 @@ async def test_claim_due_jobs_uses_current_beanie_collection_api(monkeypatch):
 
     cog = make_auto_worker()
 
-    claimed = await cog._claim_due_jobs()
+    claimed = await cog._claim_next_job()
 
-    assert len(claimed) == 1
-    assert claimed[0].video_id == "video"
-    assert collection.find_one_and_update.await_count == 5
+    assert claimed.video_id == "video"
+    assert collection.find_one_and_update.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_claim_due_jobs_reclaims_an_expired_delivery_lease(monkeypatch):
+async def test_claim_next_job_reclaims_an_expired_delivery_lease(monkeypatch):
     now = datetime.now(UTC)
     record = {
         "job_type": "auto",
@@ -365,9 +364,7 @@ async def test_claim_due_jobs_reclaims_an_expired_delivery_lease(monkeypatch):
         "claimed_at": now - timedelta(hours=1),
         "lease_expires_at": now - timedelta(minutes=1),
     }
-    collection = SimpleNamespace(
-        find_one_and_update=AsyncMock(side_effect=[None, None, None, record, None])
-    )
+    collection = SimpleNamespace(find_one_and_update=AsyncMock(side_effect=[record]))
     monkeypatch.setattr(
         SummaryJob,
         "get_pymongo_collection",
@@ -376,10 +373,10 @@ async def test_claim_due_jobs_reclaims_an_expired_delivery_lease(monkeypatch):
 
     cog = make_auto_worker(worker_id="new-worker")
 
-    claimed = await cog._claim_due_jobs()
+    claimed = await cog._claim_next_job()
 
-    assert [job.status for job in claimed] == [JobStatus.DELIVERING]
-    reclaim_query = collection.find_one_and_update.await_args_list[3].args[0]
+    assert claimed.status is JobStatus.DELIVERING
+    reclaim_query = collection.find_one_and_update.await_args.args[0]["$or"][1]
     assert reclaim_query["status"] == JobStatus.DELIVERING.value
     assert reclaim_query["$or"][0]["lease_expires_at"]["$lte"] <= datetime.now(UTC)
 
@@ -745,14 +742,14 @@ async def test_auto_summary_is_not_posted_without_thread_permission():
 @pytest.mark.asyncio
 async def test_auto_jobs_wait_until_permissions_are_granted(caplog):
     cog, job = make_youtube_fallback_job()
-    cog._claim_due_jobs = AsyncMock(return_value=[job])
+    cog._claim_next_job = AsyncMock(side_effect=[job, None])
     cog._process_pending_video = AsyncMock()
     blocked, _, _ = make_text_channel(threads=False)
     cog.bot.get_channel = lambda _: blocked
 
     await cog.process_due_videos()
 
-    cog._claim_due_jobs.assert_not_awaited()
+    cog._claim_next_job.assert_not_awaited()
     assert "Create Public Threads, Send Messages in Threads" in caplog.text
 
     allowed, _, _ = make_text_channel()
@@ -795,11 +792,29 @@ async def test_auto_text_saved_before_cards_is_delivered_unchanged():
 async def test_auto_jobs_do_not_use_a_channel_in_another_server(caplog):
     cog, job = make_youtube_fallback_job()
     cog.settings.discord_guild_id = 111
-    cog._claim_due_jobs = AsyncMock(return_value=[job])
+    cog._claim_next_job = AsyncMock(side_effect=[job, None])
     channel, _, _ = make_text_channel()
     cog.bot.get_channel = lambda _: channel
 
     await cog.process_due_videos()
 
-    cog._claim_due_jobs.assert_not_awaited()
+    cog._claim_next_job.assert_not_awaited()
     assert "not in the configured server" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_auto_worker_stops_claiming_when_permissions_are_lost():
+    cog, job = make_youtube_fallback_job()
+    allowed, _, _ = make_text_channel()
+    blocked, _, _ = make_text_channel(threads=False)
+    cog.bot.get_channel = lambda _: allowed
+    cog._claim_next_job = AsyncMock(return_value=job)
+
+    async def process(_):
+        cog.bot.get_channel = lambda _: blocked
+
+    cog._process_pending_video = AsyncMock(side_effect=process)
+
+    await cog.process_due_videos()
+
+    cog._claim_next_job.assert_awaited_once()

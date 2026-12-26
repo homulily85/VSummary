@@ -229,7 +229,7 @@ async def test_autosummary_poll_and_process_loops_delegate_each_due_item():
         next_attempt_at=datetime.now(UTC),
     )
     FakeSummaryJob.records = [due_item]
-    worker._claim_due_jobs = AsyncMock(return_value=[due_item])
+    worker._claim_next_job = AsyncMock(side_effect=[due_item, None])
     worker._process_pending_video = AsyncMock()
     worker._get_auto_summary_channel = AsyncMock(return_value=object())
 

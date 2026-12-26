@@ -57,53 +57,26 @@ class SummaryJobService:
         """
         return {"_id": job.id, "job_type": self.job_type, "claimed_by": self.worker_id}
 
-    async def claim_due_jobs(self) -> list[SummaryJob]:
-        """Claim due jobs and reclaim active jobs with missing or expired leases.
+    async def claim_next_job(self) -> SummaryJob | None:
+        """Claim the job this worker should run next.
 
-        Each claim updates one MongoDB record atomically. Log and skip records that
-        cannot be read, so they do not block other jobs.
+        Saved results come first, then the job that has been due longest. This includes
+        active jobs with missing or expired leases. Log and skip records that cannot be
+        read, so they do not block other jobs.
 
         Returns:
-            Validated records for jobs claimed by this worker. Queued jobs enter
-                generation, and ready jobs enter delivery.
+            Claimed job in its generation or delivery phase, or ``None`` if none is due.
 
         Raises:
             pymongo.errors.PyMongoError: If a MongoDB claim operation fails.
         """
-        now = datetime.now(UTC)
-        claimed: list[SummaryJob] = []
-        for old, new in (
-            (JobStatus.QUEUED, JobStatus.GENERATING),
+        for waiting, active in (
             (JobStatus.READY_TO_DELIVER, JobStatus.DELIVERING),
-            (JobStatus.GENERATING, JobStatus.GENERATING),
-            (JobStatus.DELIVERING, JobStatus.DELIVERING),
+            (JobStatus.QUEUED, JobStatus.GENERATING),
         ):
-            query: dict[str, object] = {"job_type": self.job_type, "status": old.value}
-            if old in (JobStatus.QUEUED, JobStatus.READY_TO_DELIVER):
-                query["next_attempt_at"] = {"$lte": now}
-            else:
-                query["$or"] = [
-                    {"lease_expires_at": {"$lte": now}},
-                    {"lease_expires_at": None},
-                    {"lease_expires_at": {"$exists": False}},
-                ]
-            while True:
-                record = await SummaryJob.get_pymongo_collection().find_one_and_update(
-                    query,
-                    {
-                        "$set": {
-                            "status": new.value,
-                            "claimed_by": self.worker_id,
-                            "claimed_at": now,
-                            "lease_expires_at": now + _JOB_LEASE_DURATION,
-                        }
-                    },
-                    return_document=ReturnDocument.AFTER,
-                )
-                if record is None:
-                    break
+            while (record := await self._claim_record(waiting, active)) is not None:
                 try:
-                    claimed.append(SummaryJob.model_validate(record))
+                    return SummaryJob.model_validate(record)
                 except ValidationError as exc:
                     # The claim keeps the record out of this loop until it expires.
                     fields = {
@@ -115,7 +88,48 @@ class SummaryJobService:
                         record["_id"],
                         ", ".join(sorted(fields)),
                     )
-        return claimed
+        return None
+
+    async def _claim_record(self, waiting: JobStatus, active: JobStatus) -> dict | None:
+        """Atomically lease the longest-due record in one phase.
+
+        Args:
+            waiting: Status of jobs waiting for the phase.
+            active: Status of jobs in the phase, reclaimed once their lease expires.
+
+        Returns:
+            Updated record, or ``None`` if no job is due.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the MongoDB operation fails.
+        """
+        now = datetime.now(UTC)
+        return await SummaryJob.get_pymongo_collection().find_one_and_update(
+            {
+                "job_type": self.job_type,
+                "$or": [
+                    {"status": waiting.value, "next_attempt_at": {"$lte": now}},
+                    {
+                        "status": active.value,
+                        "$or": [
+                            {"lease_expires_at": {"$lte": now}},
+                            {"lease_expires_at": None},
+                            {"lease_expires_at": {"$exists": False}},
+                        ],
+                    },
+                ],
+            },
+            {
+                "$set": {
+                    "status": active.value,
+                    "claimed_by": self.worker_id,
+                    "claimed_at": now,
+                    "lease_expires_at": now + _JOB_LEASE_DURATION,
+                }
+            },
+            sort=[("next_attempt_at", 1), ("_id", 1)],
+            return_document=ReturnDocument.AFTER,
+        )
 
     async def save_owned(self, job: SummaryJob) -> bool:
         """Persist a job's fields while its record still matches this worker.
