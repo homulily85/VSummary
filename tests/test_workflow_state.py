@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from discord_fakes import make_text_channel, reload_job
+from workers import make_auto_worker, make_worker_bot
 
 import vsummary.cogs.autosummary.autosummary as autosummary_module
 from vsummary.cogs.autosummary.autosummary import Autosummary
@@ -16,17 +17,15 @@ from vsummary.util.summarizer import (
     PermanentSummaryError,
     TransientSummaryError,
 )
-from vsummary.util.video_work import VideoWorkCoordinator
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("channel_id", [None, "invalid", 123])
 async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = SimpleNamespace(auto_summary_channel_id=channel_id)
-    cog.bot = SimpleNamespace(get_channel=Mock(return_value=None))
+    cog = make_auto_worker(
+        get_channel=Mock(return_value=None),
+        settings=SimpleNamespace(auto_summary_channel_id=channel_id),
+    )
     job = object()
     cog._claim_due_jobs = AsyncMock(return_value=[job])
     cog._process_pending_video = AsyncMock()
@@ -88,28 +87,16 @@ def fake_job_persistence(monkeypatch):
 
 
 def make_youtube_fallback_job(*, enabled=True, retry_count=1):
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(
-        source_retry_limit=2,
-        delivery_retry_limit=3,
-        auto_summary_channel_id=123,
-        youtube_yt_dlp_fallback_enabled=enabled,
-    )
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value=None))
-    cog.summary_service = SimpleNamespace(
-        summarize=AsyncMock(side_effect=TransientSummaryError("no transcript"))
+    cog = make_auto_worker(
+        settings=SimpleNamespace(
+            source_retry_limit=2,
+            delivery_retry_limit=3,
+            auto_summary_channel_id=123,
+            youtube_yt_dlp_fallback_enabled=enabled,
+        ),
+        summary_service=SimpleNamespace(
+            summarize=AsyncMock(side_effect=TransientSummaryError("no transcript"))
+        ),
     )
     cog._save_item = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
@@ -307,24 +294,12 @@ async def test_delivery_failure_keeps_persisted_summary_and_does_not_regenerate(
     monkeypatch,
 ):
     target = SimpleNamespace(send=AsyncMock(side_effect=RuntimeError("discord down")))
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
+    cog = make_auto_worker(
         get_channel=lambda _: target,
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(auto_summary_channel_id=123, delivery_retry_limit=3)
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value=None))
-    cog.summary_service = SimpleNamespace(
-        summarize=AsyncMock(return_value=[Topic(name="Intro", detail="Details")])
+        settings=SimpleNamespace(auto_summary_channel_id=123, delivery_retry_limit=3),
+        summary_service=SimpleNamespace(
+            summarize=AsyncMock(return_value=[Topic(name="Intro", detail="Details")])
+        ),
     )
     job = FakeJob()
 
@@ -365,13 +340,7 @@ async def test_claim_due_jobs_uses_current_beanie_collection_api(monkeypatch):
         classmethod(lambda cls: collection),
     )
 
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.worker_id = "worker"
+    cog = make_auto_worker()
 
     claimed = await cog._claim_due_jobs()
 
@@ -405,13 +374,7 @@ async def test_claim_due_jobs_reclaims_an_expired_delivery_lease(monkeypatch):
         classmethod(lambda cls: collection),
     )
 
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.worker_id = "new-worker"
+    cog = make_auto_worker(worker_id="new-worker")
 
     claimed = await cog._claim_due_jobs()
 
@@ -431,20 +394,10 @@ async def test_delivery_retry_resumes_after_the_last_confirmed_chunk():
             if len(sent) == 2:
                 raise RuntimeError("discord down")
 
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
+    cog = make_auto_worker(
         get_channel=lambda _: Target(),
+        settings=SimpleNamespace(auto_summary_channel_id=123, delivery_retry_limit=3),
     )
-    cog.settings = SimpleNamespace(auto_summary_channel_id=123, delivery_retry_limit=3)
     job = FakeJob()
     job.status = JobStatus.DELIVERING
     job.summary_details = [Topic(name="Topic", detail="a" * 5_000)]
@@ -460,13 +413,7 @@ async def test_delivery_retry_resumes_after_the_last_confirmed_chunk():
         async def send(self, _content, *, embed, **_kwargs):
             sent.append(embed.footer.text)
 
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        get_channel=lambda _: WorkingTarget(),
-    )
+    cog.bot = make_worker_bot(get_channel=lambda _: WorkingTarget())
     await cog._deliver_for_job(job)
 
     assert sent.count(first_chunk) == 1
@@ -483,20 +430,10 @@ async def test_source_failure_uses_configured_retry_limit_in_notification():
         async def send(self, message):
             messages.append(message)
 
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
+    cog = make_auto_worker(
         get_channel=lambda _: Target(),
+        settings=SimpleNamespace(auto_summary_channel_id=123, source_retry_limit=2),
     )
-    cog.settings = SimpleNamespace(auto_summary_channel_id=123, source_retry_limit=2)
     job = FakeJob()
     job.retry_count = 1
 
@@ -510,28 +447,16 @@ async def test_source_failure_uses_configured_retry_limit_in_notification():
 
 @pytest.mark.asyncio
 async def test_invalid_notebooklm_topic_response_retries_immediately_then_succeeds():
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value=None))
-    cog.summary_service = SimpleNamespace(
-        summarize=AsyncMock(
-            side_effect=[
-                InvalidSummaryResponse("NotebookLM did not return JSON topic data"),
-                [Topic(name="Intro", detail="Details")],
-            ]
-        )
+    cog = make_auto_worker(
+        settings=SimpleNamespace(source_retry_limit=5),
+        summary_service=SimpleNamespace(
+            summarize=AsyncMock(
+                side_effect=[
+                    InvalidSummaryResponse("NotebookLM did not return JSON topic data"),
+                    [Topic(name="Intro", detail="Details")],
+                ]
+            )
+        ),
     )
     job = FakeJob()
 
@@ -546,23 +471,11 @@ async def test_invalid_notebooklm_topic_response_retries_immediately_then_succee
 @pytest.mark.asyncio
 async def test_invalid_notebooklm_topic_response_queues_after_immediate_retry():
     error = InvalidSummaryResponse("NotebookLM did not return JSON topic data")
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value=None))
-    cog.summary_service = SimpleNamespace(
-        summarize=AsyncMock(side_effect=[error, error])
+    cog = make_auto_worker(
+        settings=SimpleNamespace(source_retry_limit=5),
+        summary_service=SimpleNamespace(
+            summarize=AsyncMock(side_effect=[error, error])
+        ),
     )
     job = FakeJob()
 
@@ -582,21 +495,9 @@ async def test_generation_cancels_when_refreshed_topic_is_ignored(monkeypatch):
     monkeypatch.setattr(
         autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
+    cog = make_auto_worker(
+        holodex=SimpleNamespace(get_video_topic=AsyncMock(return_value="SHORTS"))
     )
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value="SHORTS"))
-    cog.summary_service = SimpleNamespace(summarize=AsyncMock())
     job = FakeJob()
     job.available_at = published_at
 
@@ -638,22 +539,9 @@ async def test_cancellation_persists_and_releases_claimed_job(monkeypatch):
         claimed_at=datetime.now(UTC),
         lease_expires_at=datetime.now(UTC) + timedelta(minutes=15),
     )
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.worker_id = "worker"
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
+    cog = make_auto_worker(
+        holodex=SimpleNamespace(get_video_topic=AsyncMock(return_value="shorts"))
     )
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value="shorts"))
-    cog.summary_service = SimpleNamespace(summarize=AsyncMock())
 
     assert not await cog._generate_for_job(job)
 
@@ -672,22 +560,11 @@ async def test_generation_uses_policy_effective_at_video_publication(monkeypatch
     monkeypatch.setattr(
         autosummary_module, "policy_ignores_video", AsyncMock(return_value=False)
     )
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.holodex = SimpleNamespace(get_video_topic=AsyncMock(return_value="shorts"))
-    cog.summary_service = SimpleNamespace(
-        summarize=AsyncMock(return_value=[Topic(name="Intro", detail="Details")])
+    cog = make_auto_worker(
+        summary_service=SimpleNamespace(
+            summarize=AsyncMock(return_value=[Topic(name="Intro", detail="Details")])
+        ),
+        holodex=SimpleNamespace(get_video_topic=AsyncMock(return_value="shorts")),
     )
     job = FakeJob()
     job.available_at = published_at
@@ -699,30 +576,19 @@ async def test_generation_uses_policy_effective_at_video_publication(monkeypatch
 
 @pytest.mark.asyncio
 async def test_generation_continues_after_two_failed_topic_refreshes():
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.holodex = SimpleNamespace(
-        get_video_topic=AsyncMock(
-            side_effect=[
-                TransientHolodexError("unavailable"),
-                TransientHolodexError("still unavailable"),
-            ]
-        )
-    )
-    cog.summary_service = SimpleNamespace(
-        summarize=AsyncMock(return_value=[Topic(name="Intro", detail="Details")])
+    cog = make_auto_worker(
+        settings=SimpleNamespace(source_retry_limit=5),
+        summary_service=SimpleNamespace(
+            summarize=AsyncMock(return_value=[Topic(name="Intro", detail="Details")])
+        ),
+        holodex=SimpleNamespace(
+            get_video_topic=AsyncMock(
+                side_effect=[
+                    TransientHolodexError("unavailable"),
+                    TransientHolodexError("still unavailable"),
+                ]
+            )
+        ),
     )
     job = FakeJob()
 
@@ -741,25 +607,13 @@ async def test_second_topic_refresh_can_still_cancel_ignored_video(monkeypatch):
     monkeypatch.setattr(
         autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.holodex = SimpleNamespace(
-        get_video_topic=AsyncMock(
-            side_effect=[TransientHolodexError("unavailable"), "shorts"]
+    cog = make_auto_worker(
+        holodex=SimpleNamespace(
+            get_video_topic=AsyncMock(
+                side_effect=[TransientHolodexError("unavailable"), "shorts"]
+            )
         )
     )
-    cog.summary_service = SimpleNamespace(summarize=AsyncMock())
     job = FakeJob()
     job.available_at = published_at
 
@@ -777,23 +631,9 @@ async def test_missing_topic_is_retried_before_generation(monkeypatch):
     monkeypatch.setattr(
         autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
+    cog = make_auto_worker(
+        holodex=SimpleNamespace(get_video_topic=AsyncMock(side_effect=[None, "shorts"]))
     )
-    cog.holodex = SimpleNamespace(
-        get_video_topic=AsyncMock(side_effect=[None, "shorts"])
-    )
-    cog.summary_service = SimpleNamespace(summarize=AsyncMock())
     job = FakeJob()
     job.available_at = published_at
 
@@ -826,13 +666,7 @@ async def test_owned_job_writes_include_the_current_claimed_by(monkeypatch):
         "get_pymongo_collection",
         classmethod(lambda cls: collection),
     )
-    cog = Autosummary.__new__(Autosummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.settings = None
-    cog.summary_service = None
-    cog.notebook = None
-    cog.worker_id = "worker"
+    cog = make_auto_worker()
 
     assert await cog._save_item(job)
     assert collection.update_one.await_args.args[0] == {

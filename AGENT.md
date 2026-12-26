@@ -25,7 +25,7 @@ every change, no exceptions:
    (`test_settings.py`, `test_models.py`,
    `test_holodex.py`, `test_video.py`,
    `test_youtube.py`, `test_formatting.py`, or `test_workflow_state.py`).
-   Use `test_integration.py` only when coverage genuinely spans multiple
+   Use `test_summary_workers.py` only when coverage genuinely spans multiple
    boundaries. The test(s) should express the desired behavior and are
    expected to **fail** at this point since the implementation doesn't
    exist/isn't updated yet.
@@ -123,8 +123,15 @@ src/vsummary/
     └── youtube.py         # YouTube URL/ID normalization and validation
 
 tests/                     # focused files are named after the module they cover
-├── discord_fakes.py         # shared Discord fakes
-├── test_integration.py      # mixed Discord, NotebookLM, and autosummary coverage
+├── conftest.py              # fake_storage fixture (in-memory MongoDB documents)
+├── workers.py               # builds workers with their real constructors
+├── discord_fakes.py         # interactions, channels, and threads
+├── summary_fakes.py         # NotebookLM client, documents, and jobs
+├── test_commands.py         # summary, queue, and cache slash commands
+├── test_startup.py          # startup, server lock, and readiness checks
+├── test_autosummary.py      # channel/topic commands, polling, automatic jobs
+├── test_notebooklm.py       # topic and detail generation, cache, and uploads
+├── test_summary_workers.py  # behavior shared by both summary workers
 ├── test_mongo.py            # needs MONGODB_TEST_URI; skipped otherwise
 └── test_workflow_state.py   # autosummary generation/delivery state transitions
 ```
@@ -169,10 +176,9 @@ Notes for agents:
 - `util/youtube.py` is YouTube-only. Use `util/video.py` for the
   source-agnostic `VideoRef` boundary and `util/summarizer.py` for NotebookLM
   work. Keep both free of Discord dependencies so they remain unit-testable.
-- `tests/` reflects the current focused coverage plus the existing mixed
-  `test_integration.py`; add focused tests beside the closest existing test
-  file rather than assuming the old `test_cogs.py`/`test_summarizer.py`
-  layout.
+- Add tests to the file that covers the same feature. Build workers with
+  `make_auto_worker()` or `make_manual_worker()` from `tests/workers.py`, never with
+  `__new__`, so constructor changes reach every test.
 
 ## Setup & common commands
 

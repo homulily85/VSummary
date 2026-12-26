@@ -34,3 +34,47 @@ def make_text_channel(*, threads=True, embeds=True):
     channel.send = AsyncMock(return_value=message)
     channel.get_partial_message = Mock(return_value=message)
     return channel, message, thread
+
+
+class FakeResponse:
+    def __init__(self):
+        self.deferred = []
+        self.sent = None
+        self.sent_kwargs = None
+
+    async def defer(self, **kwargs):
+        self.deferred.append(kwargs)
+
+    async def send_message(self, content, **kwargs):
+        self.sent = content
+        self.sent_kwargs = kwargs
+
+
+class FakeFollowup:
+    def __init__(self):
+        self.messages = []
+
+    async def send(self, content, **kwargs):
+        self.messages.append((content, kwargs))
+
+
+class FakeInteraction:
+    def __init__(self):
+        self.response = FakeResponse()
+        self.followup = FakeFollowup()
+        self.edited_views = []
+        self.channel_id = 123
+        self.channel = Mock(spec=discord.TextChannel)
+        self.app_permissions = discord.Permissions.all()
+        self.user = SimpleNamespace(id=456)
+
+    async def edit_original_response(self, **kwargs):
+        self.edited_views.append(kwargs)
+
+
+class FakeChannelTarget:
+    def __init__(self):
+        self.messages = []
+
+    async def send(self, content, *, embed=None, **_kwargs):
+        self.messages.append(embed.description if embed else content)

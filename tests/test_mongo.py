@@ -11,9 +11,8 @@ import pytest
 from beanie import init_beanie
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
+from workers import make_auto_worker, make_manual_worker
 
-from vsummary.cogs.autosummary.autosummary import Autosummary
-from vsummary.cogs.manualsummary.manualsummary import ManualSummary
 from vsummary.model.channel import AutoSummaryTopicPolicy, JobStatus, SummaryJob
 from vsummary.util.auto_summary_topics import (
     get_ignored_auto_summary_topics,
@@ -81,14 +80,8 @@ async def test_workers_claim_only_their_job_type(database):
         lease_expires_at=now - timedelta(minutes=1),
         delivery_chunks=["saved"],
     ).insert()
-    auto_worker = Autosummary.__new__(Autosummary)
-    auto_worker.settings = None
-    auto_worker.summary_service = None
-    auto_worker.notebook = None
-    auto_worker.worker_id = "auto-worker"
-    manual_worker = ManualSummary.__new__(ManualSummary)
-    manual_worker.settings = None
-    manual_worker.worker_id = "manual-worker"
+    auto_worker = make_auto_worker(worker_id="auto-worker")
+    manual_worker = make_manual_worker(worker_id="manual-worker")
     claimed_auto = await auto_worker._claim_due_jobs()
     assert [job.id for job in claimed_auto] == [auto.id]
     claimed_manual = await manual_worker._claim_due_jobs()
