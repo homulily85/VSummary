@@ -63,6 +63,10 @@ an auto `SummaryJob` for each eligible stream. Generation is delayed until at le
 `autosummary.transcript_delay_seconds` after the stream ends (two hours by
 default) to give a transcript time to become available.
 
+The first poll of a channel reads every stream since it was added. Later polls start
+seven days before the last successful one. The extra week finds streams that were still
+live or that Holodex listed late. A stream listed more than seven days late is missed.
+
 If Holodex fails for a channel, the poller skips that channel for 30 minutes, then 1,
 2, 4, and at most 8 hours until a poll succeeds. Other channels are not delayed, and
 the next successful poll finds every stream missed in between. A restart clears the
@@ -129,7 +133,7 @@ automatically truncated, and coverage and length compliance depend on NotebookLM
 
 | Collection/model | Purpose | Important invariants |
 | --- | --- | --- |
-| `FollowedChannel` | Channels followed for automatic summaries. | One record per `channel_id`; `added_at` is UTC. |
+| `FollowedChannel` | Channels followed for automatic summaries. | One record per `channel_id`; `added_at` and `last_polled_at` are UTC. |
 | `AutoSummaryTopicPolicy` | Effective-dated global topic decisions. | The latest decision before a video's publication controls whether it is queued. |
 | `SummaryJob` | Automatic and user-requested generation/delivery jobs, distinguished by required `job_type` (`auto` / `manual`). | Auto-only unique `(channel_id, video_id)`; manual delivery uses `discord_channel_id`. Retry, lease, payload and chunk checkpoints share one schema. |
 | `VideoSummary` | Cached NotebookLM topics and details. | Unique `(source, video_id, output_language)` cache key; untagged legacy records are preserved. |

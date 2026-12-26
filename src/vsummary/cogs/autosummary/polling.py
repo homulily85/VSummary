@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 
 HOLODEX_PAGE_SIZE = 50
 POLL_INTERVAL = timedelta(minutes=30)
+# Streams are listed by start time once they end. Read this far before the last poll to
+# find streams that were still live, or that Holodex listed late.
+POLL_OVERLAP = timedelta(days=7)
 _MAX_RETRY_DELAY = timedelta(hours=8)
 # Let a poll that starts slightly early still count as on time.
 _POLL_TOLERANCE_SECONDS = 60
@@ -73,11 +76,13 @@ class HolodexPoller:
 
         Log individual channel failures and continue with the remaining subscriptions.
         After a Holodex failure, skip that channel for 30 minutes, then 1, 2, 4, and at
-        most 8 hours until a poll succeeds. Later polls still find every missed stream.
+        most 8 hours until a poll succeeds. Each poll starts before the last successful
+        one, so it also finds streams missed in between.
 
         Raises:
             pymongo.errors.PyMongoError: If the followed channel list cannot be loaded.
         """
+        polled_at = datetime.now(UTC)
         poll_started = monotonic()
         channels = await FollowedChannel.find().to_list()
         # Following a channel again changes its time, which starts a new backoff.
@@ -88,10 +93,13 @@ class HolodexPoller:
             backoff = self._backoffs.get(key)
             if backoff and poll_started + _POLL_TOLERANCE_SECONDS < backoff.retry_at:
                 continue
+            since = channel.added_at
+            if channel.last_polled_at is not None:
+                since = max(since, channel.last_polled_at - POLL_OVERLAP)
             try:
                 videos = await self.holodex.fetch_channel_videos_since(
                     channel.channel_id,
-                    channel.added_at,
+                    since,
                     page_size=HOLODEX_PAGE_SIZE,
                 )
                 self._backoffs.pop(key, None)
@@ -108,6 +116,7 @@ class HolodexPoller:
                         )
                         continue
                     await self._enqueue_new_video(video, channel)
+                await channel.record_poll(polled_at)
             except HolodexError:
                 backoff = self._backoffs.setdefault(key, _ChannelBackoff())
                 delay = backoff.record_failure(poll_started)

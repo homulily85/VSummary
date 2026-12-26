@@ -736,3 +736,48 @@ async def test_poll_loop_survives_errors_in_either_step(caplog, error):
         "Could not check followed channels; trying again at the next poll" in messages
     )
     assert "Could not process automatic jobs; trying again at the next poll" in messages
+
+
+@pytest.mark.asyncio
+async def test_poll_reads_only_streams_since_the_last_successful_poll():
+    now = datetime.now(UTC)
+    week = timedelta(days=7)
+    new = FakeFollowedChannel("new", "New", now - timedelta(days=90))
+    polled = FakeFollowedChannel("polled", "Polled", now - timedelta(days=90))
+    polled.last_polled_at = now - timedelta(days=30)
+    recent = FakeFollowedChannel("recent", "Recent", now - timedelta(days=1))
+    recent.last_polled_at = now - timedelta(minutes=30)
+    FakeFollowedChannel.records = [new, polled, recent]
+    poller = HolodexPoller(make_worker_bot())
+    fetch = poller.holodex.fetch_channel_videos_since = AsyncMock(return_value=[])
+
+    await poller.check_new_videos()
+
+    # Reading an extra week finds streams that were live or unlisted at the last poll.
+    assert [call.args for call in fetch.await_args_list] == [
+        ("new", new.added_at),
+        ("polled", now - timedelta(days=30) - week),
+        ("recent", recent.added_at),
+    ]
+    for channel in FakeFollowedChannel.records:
+        assert now <= channel.last_polled_at <= datetime.now(UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["Holodex", "queue"])
+async def test_failed_poll_does_not_move_the_start_of_the_next_one(failure):
+    now = datetime.now(UTC)
+    channel = FakeFollowedChannel("UC1", "Channel", now - timedelta(days=90))
+    channel.last_polled_at = last_polled_at = now - timedelta(days=20)
+    FakeFollowedChannel.records = [channel]
+    poller = HolodexPoller(make_worker_bot())
+    video = HolodexVideo("video", "Title", None, now, "Channel")
+    poller.holodex.fetch_channel_videos_since = AsyncMock(
+        side_effect=TransientHolodexError("503") if failure == "Holodex" else None,
+        return_value=[video],
+    )
+    poller._enqueue_new_video = AsyncMock(side_effect=AutoReconnect("offline"))
+
+    await poller.check_new_videos()
+
+    assert channel.last_polled_at == last_polled_at

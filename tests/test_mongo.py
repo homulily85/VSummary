@@ -8,13 +8,21 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from beanie import init_beanie
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
-from workers import make_auto_worker, make_manual_worker
+from workers import make_auto_worker, make_manual_worker, make_worker_bot
 
-from vsummary.model.channel import AutoSummaryTopicPolicy, JobStatus, SummaryJob
+from vsummary.cogs.autosummary.polling import HolodexPoller
+from vsummary.model.channel import (
+    AutoSummaryTopicPolicy,
+    FollowedChannel,
+    JobStatus,
+    SummaryJob,
+)
+from vsummary.util import holodex
 from vsummary.util.auto_summary_topics import (
     get_ignored_auto_summary_topics,
     policy_ignores_video,
@@ -31,7 +39,8 @@ async def database():
     database = client["vsummary_test_" + uuid.uuid4().hex]
     try:
         await init_beanie(
-            database=database, document_models=[SummaryJob, AutoSummaryTopicPolicy]
+            database=database,
+            document_models=[SummaryJob, AutoSummaryTopicPolicy, FollowedChannel],
         )
         yield database
     finally:
@@ -233,3 +242,62 @@ async def test_manual_worker_runs_other_videos_while_one_is_busy(database):
         assert (await SummaryJob.get(waiting.id)).status is JobStatus.QUEUED
 
     assert await poll() == [waiting.id, interrupted.id]
+
+
+async def test_later_polls_read_one_page_and_still_find_late_streams(
+    database, monkeypatch
+):
+    monkeypatch.setattr(holodex, "_REQUEST_INTERVAL_SECONDS", 0)
+    now = datetime.now(UTC).replace(microsecond=0)
+    # A record saved before polls were remembered.
+    await database.FollowedChannel.insert_one(
+        {"channel_id": "UC1", "name": "Name", "added_at": now - timedelta(days=200)}
+    )
+    started = {f"video-{day}": now - timedelta(days=day) for day in range(1, 121)}
+    offsets = []
+
+    async def handler(request):
+        offset = int(request.url.params["offset"])
+        offsets.append(offset)
+        newest_first = sorted(started, key=started.get, reverse=True)
+        page = [
+            {
+                "id": video_id,
+                "title": video_id,
+                "available_at": started[video_id].isoformat(),
+                "duration": 60,
+                "channel": {"name": "Name"},
+            }
+            for video_id in newest_first[offset : offset + 50]
+        ]
+        return httpx.Response(200, json=page)
+
+    client = holodex.HolodexClient(httpx.MockTransport(handler), api_key="test")
+    poller = HolodexPoller(make_worker_bot(holodex=client))
+    try:
+        await poller.check_new_videos()
+        assert offsets == [0, 50, 100]
+        assert await SummaryJob.count() == 120
+
+        offsets.clear()
+        started["listed-late"] = now - timedelta(days=5)
+        await poller.check_new_videos()
+    finally:
+        await client.aclose()
+
+    assert offsets == [0]
+    assert await SummaryJob.count() == 121
+    assert await SummaryJob.find_one({"video_id": "listed-late"})
+
+
+async def test_recording_a_poll_does_not_restore_a_removed_channel(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+    channel = await FollowedChannel(
+        channel_id="UC1", name="Name", added_at=now
+    ).insert()
+    await channel.record_poll(now)
+    assert (await FollowedChannel.get(channel.id)).last_polled_at == now
+
+    await FollowedChannel.find_one({"channel_id": "UC1"}).delete()
+    await channel.record_poll(now)
+    assert await FollowedChannel.count() == 0

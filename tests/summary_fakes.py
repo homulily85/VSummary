@@ -190,6 +190,7 @@ class FakeFollowedChannel:
         self.channel_id = channel_id
         self.name = name
         self.added_at = added_at or datetime.min.replace(tzinfo=UTC)
+        self.last_polled_at = None
         self.deleted = False
 
     @classmethod
@@ -209,6 +210,9 @@ class FakeFollowedChannel:
 
     async def delete(self):
         self.deleted = True
+
+    async def record_poll(self, polled_at):
+        self.last_polled_at = polled_at
 
 
 def make_autosummary(bot=None):
