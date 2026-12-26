@@ -224,7 +224,7 @@ def test_download_x_space_audio_preserves_conversion_errors(monkeypatch, tmp_pat
     monkeypatch.setattr(x_space.yt_dlp, "YoutubeDL", lambda _: downloader)
 
     with pytest.raises(
-        x_space.XSpaceAudioUnavailableError,
+        x_space.XSpaceAudioError,
         match="Postprocessing: Conversion failed!",
     ):
         x_space._download(f"https://x.com/i/spaces/{SPACE_ID}", str(tmp_path))

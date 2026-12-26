@@ -43,7 +43,7 @@ def test_download_preserves_yt_dlp_postprocessing_errors(monkeypatch, tmp_path):
     monkeypatch.setattr(twitch.yt_dlp, "YoutubeDL", lambda _: downloader)
 
     with pytest.raises(
-        twitch.TwitchAudioUnavailableError,
+        twitch.TwitchAudioError,
         match="Postprocessing: Conversion failed!",
     ):
         twitch._download("https://www.twitch.tv/videos/123456789", str(tmp_path))

@@ -58,7 +58,7 @@ def _download(url: str, directory: str) -> Path:
     except TwitchAudioUnavailableError:
         raise
     except (yt_dlp.utils.DownloadError, yt_dlp.utils.PostProcessingError) as exc:
-        raise TwitchAudioUnavailableError(
+        raise TwitchAudioError(
             f"Twitch audio download or conversion failed: {exc}"
         ) from exc
     paths = list(Path(directory).glob("*.m4a"))

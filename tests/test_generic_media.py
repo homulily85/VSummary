@@ -99,12 +99,12 @@ def test_download_converts_one_media_and_checks_result(monkeypatch, tmp_path):
     downloader.download.assert_not_called()
 
 
-def test_download_classifies_transient_failure(monkeypatch, tmp_path):
+def test_download_failure_is_not_retryable(monkeypatch, tmp_path):
     monkeypatch.setattr(generic_media.shutil, "which", lambda _: "/usr/bin/ffmpeg")
     downloader = _downloader(monkeypatch, {"id": "123"})
     downloader.process_info.side_effect = yt_dlp.utils.DownloadError("HTTP 503")
 
-    with pytest.raises(generic_media.GenericMediaError):
+    with pytest.raises(generic_media.GenericMediaUnavailableError):
         generic_media._download("https://vimeo.com/123", str(tmp_path))
 
 

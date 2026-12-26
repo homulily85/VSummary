@@ -4,10 +4,13 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import product
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+import yt_dlp
 from notebooklm import ChatError, SourceAddError
 from summary_fakes import (
     VIDEO_ID,
@@ -32,6 +35,7 @@ from vsummary.settings import RuntimeConfig
 from vsummary.util.summarizer import (
     NotebookLMSummaryService,
 )
+from vsummary.util.video import VideoRef
 
 pytestmark = pytest.mark.usefixtures("fake_storage")
 
@@ -444,3 +448,103 @@ async def test_quota_defers_workers_without_retry_or_fallback(operation):
     assert job.claimed_by is None
     assert not client.created
     assert not client.prompts
+
+
+MEDIA_SOURCES = {
+    "twitch": VideoRef(source="twitch", video_id="123456789"),
+    "x_space": VideoRef(source="x_space", video_id="1OwxWwQOPlNxQ"),
+    "yt_dlp": VideoRef(source="yt_dlp", video_id="hash", url="https://vimeo.com/123"),
+}
+
+
+def make_media_job(monkeypatch, source, *, address="93.184.216.34"):
+    """Build a manual job for one media source with a fake yt-dlp downloader."""
+    downloader = MagicMock()
+    downloader.__enter__.return_value = downloader
+    downloader.extract_info.return_value = {
+        "id": MEDIA_SOURCES[source].video_id,
+        "extractor_key": "TwitterSpaces" if source == "x_space" else "Other",
+        "live_status": "was_live",
+        "formats": [{"url": "https://media.example/audio"}],
+    }
+    monkeypatch.setattr("yt_dlp.YoutubeDL", lambda _: downloader)
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(
+        "socket.getaddrinfo", lambda *_: [(None, None, None, None, (address, 443))]
+    )
+    cog, job = make_worker_job(FakeNotebookClient(), RuntimeConfig(), "topics")
+    ref = MEDIA_SOURCES[source]
+    job.source, job.video_id, job.source_url = ref.source, ref.video_id, ref.url
+    return cog, job, downloader
+
+
+def assert_failed_once(job, *, retried):
+    assert job.retry_count == 1
+    assert job.failure_notice is not retried
+    assert job.status is (JobStatus.QUEUED if retried else JobStatus.READY_TO_DELIVER)
+    if retried:
+        assert job.next_attempt_at > datetime.now(UTC) + timedelta(minutes=59)
+
+
+@pytest.mark.parametrize("stage", ["lookup", "download", "output"])
+@pytest.mark.parametrize(
+    ("source", "retried"), [("twitch", True), ("x_space", True), ("yt_dlp", False)]
+)
+async def test_failed_media_downloads_retry_only_for_twitch_and_x(
+    monkeypatch, source, retried, stage
+):
+    cog, job, downloader = make_media_job(monkeypatch, source)
+    error = yt_dlp.utils.DownloadError("HTTP 503")
+    if stage == "lookup":
+        downloader.extract_info.side_effect = error
+    elif stage == "download":
+        downloader.download.side_effect = downloader.process_info.side_effect = error
+    # The fake writes no file, so the "output" stage has no audio to upload.
+
+    await cog._generate(job)
+
+    assert_failed_once(job, retried=retried)
+
+
+async def test_unresolved_media_host_is_not_retried(monkeypatch):
+    cog, job, _ = make_media_job(monkeypatch, "yt_dlp")
+    monkeypatch.setattr("socket.getaddrinfo", Mock(side_effect=OSError("DNS")))
+
+    await cog._generate(job)
+
+    assert_failed_once(job, retried=False)
+
+
+@pytest.mark.parametrize(
+    ("source", "problem"),
+    [
+        *product(MEDIA_SOURCES, ["no_ffmpeg", "no_media", "too_large"]),
+        ("x_space", "live"),
+        ("yt_dlp", "live"),
+    ],
+)
+async def test_media_that_can_never_work_is_not_retried(monkeypatch, source, problem):
+    cog, job, downloader = make_media_job(monkeypatch, source)
+    if problem == "no_ffmpeg":
+        monkeypatch.setattr("shutil.which", lambda _: None)
+    elif problem == "live":
+        downloader.extract_info.return_value["live_status"] = "is_live"
+    elif problem == "no_media":
+        downloader.extract_info.return_value = None
+    else:
+
+        def write_large_file(*_):
+            folder = Path(options[-1]["outtmpl"]).parent
+            with (folder / "audio.m4a").open("wb") as stream:
+                stream.truncate(190 * 1024**2 + 1)
+
+        options = []
+        monkeypatch.setattr(
+            "yt_dlp.YoutubeDL", lambda value: options.append(value) or downloader
+        )
+        downloader.download.side_effect = write_large_file
+        downloader.process_info.side_effect = write_large_file
+
+    await cog._generate(job)
+
+    assert_failed_once(job, retried=False)

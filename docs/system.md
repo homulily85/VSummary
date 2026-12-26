@@ -159,6 +159,10 @@ retries (one by default) while the job remains
 claimed; only a subsequent failure enters the durable retry queue and consumes
 one source retry. Permanent source failures bypass the source retry queue.
 
+Failed Twitch and X Space audio downloads are retried. Failed downloads from other
+sites are permanent, so the user hears at once. Media that can never work, such as a
+live stream or a file over the upload limit, is permanent for every source.
+
 With `youtube.yt_dlp_fallback_enabled = true` (default `false`), a retryable
 NotebookLM generation failure that exhausts normal YouTube retries queues one
 final audio-based attempt. Both automatic and manual jobs persist the

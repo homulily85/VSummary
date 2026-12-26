@@ -43,7 +43,7 @@ def _ensure_public_host(url: str) -> None:
     try:
         addresses = socket.getaddrinfo(parsed.hostname, port)
     except OSError as exc:
-        raise GenericMediaError("Could not resolve the media host.") from exc
+        raise GenericMediaUnavailableError("Could not resolve the media host.") from exc
     if not addresses or any(
         not ip_address(entry[4][0]).is_global for entry in addresses
     ):
@@ -170,12 +170,14 @@ def _download(url: str, directory: str) -> Path:
     except GenericMediaUnavailableError:
         raise
     except (yt_dlp.utils.DownloadError, yt_dlp.utils.PostProcessingError) as exc:
-        raise GenericMediaError(
+        raise GenericMediaUnavailableError(
             f"Media audio download or conversion failed: {exc}"
         ) from exc
     paths = list(Path(directory).glob("*.m4a"))
     if len(paths) != 1:
-        raise GenericMediaError("Media download did not produce one M4A file.")
+        raise GenericMediaUnavailableError(
+            "Media download did not produce one M4A file."
+        )
     if paths[0].stat().st_size > MAX_AUDIO_BYTES:
         raise GenericMediaUnavailableError(
             "Media audio exceeds NotebookLM's upload limit."

@@ -294,7 +294,7 @@ def _download(url: str, directory: str) -> Path:
     except XSpaceResolutionError as exc:
         raise XSpaceAudioUnavailableError(str(exc)) from exc
     except (yt_dlp.utils.DownloadError, yt_dlp.utils.PostProcessingError) as exc:
-        raise XSpaceAudioUnavailableError(
+        raise XSpaceAudioError(
             f"X Space audio download or conversion failed: {exc}"
         ) from exc
 
