@@ -1,20 +1,23 @@
 """Worker ownership and resumable delivery for MongoDB-backed summary jobs."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from logging import Logger
 from typing import Literal
 
+from pydantic import ValidationError
 from pymongo import ReturnDocument
 
 from vsummary.model.channel import JobStatus, SummaryJob
-from vsummary.services.summary_retry import delivery_failure
+from vsummary.services.summary_retry import delivery_failure, source_failure
 from vsummary.settings import RuntimeConfig
 from vsummary.util.discord import split_message
 
 _JOB_LEASE_DURATION = timedelta(seconds=900)
+# Two workers must finish within Docker's default ten-second stop period.
+_RELEASE_TIMEOUT_SECONDS = 3
 
 
 class LeaseLostError(Exception):
@@ -56,53 +59,97 @@ class SummaryJobService:
         """
         return {"_id": job.id, "job_type": self.job_type, "claimed_by": self.worker_id}
 
-    async def claim_due_jobs(self) -> list[SummaryJob]:
-        """Claim due jobs and reclaim active jobs with missing or expired leases.
+    async def claim_next_job(
+        self, busy_videos: Collection[tuple[str, str]] = ()
+    ) -> SummaryJob | None:
+        """Claim the job this worker should run next.
 
-        Each claim updates one MongoDB record atomically.
+        Saved results come first, then the job that has been due longest. This includes
+        active jobs with missing or expired leases. Log and skip records that cannot be
+        read, so they do not block other jobs.
+
+        Args:
+            busy_videos: Source and ID of videos whose jobs should not start generating
+                yet. Their saved results can still be posted.
 
         Returns:
-            Validated records for jobs claimed by this worker. Queued jobs enter
-                generation, and ready jobs enter delivery.
+            Claimed job in its generation or delivery phase, or ``None`` if none is due.
 
         Raises:
             pymongo.errors.PyMongoError: If a MongoDB claim operation fails.
-            pydantic.ValidationError: If a claimed document fails model validation.
+        """
+        for waiting, active, skipped in (
+            (JobStatus.READY_TO_DELIVER, JobStatus.DELIVERING, ()),
+            (JobStatus.QUEUED, JobStatus.GENERATING, busy_videos),
+        ):
+            while record := await self._claim_record(waiting, active, skipped):
+                try:
+                    return SummaryJob.model_validate(record)
+                except ValidationError as exc:
+                    # The claim keeps the record out of this loop until it expires.
+                    fields = {
+                        ".".join(map(str, error["loc"])) or "job"
+                        for error in exc.errors()
+                    }
+                    self.logger.error(
+                        "Skipping unreadable summary job %s; invalid fields: %s",
+                        record["_id"],
+                        ", ".join(sorted(fields)),
+                    )
+        return None
+
+    async def _claim_record(
+        self,
+        waiting: JobStatus,
+        active: JobStatus,
+        skipped_videos: Collection[tuple[str, str]],
+    ) -> dict | None:
+        """Atomically lease the longest-due record in one phase.
+
+        Args:
+            waiting: Status of jobs waiting for the phase.
+            active: Status of jobs in the phase, reclaimed once their lease expires.
+            skipped_videos: Source and ID of videos whose jobs are left alone.
+
+        Returns:
+            Updated record, or ``None`` if no job is due.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the MongoDB operation fails.
         """
         now = datetime.now(UTC)
-        claimed: list[SummaryJob] = []
-        for old, new in (
-            (JobStatus.QUEUED, JobStatus.GENERATING),
-            (JobStatus.READY_TO_DELIVER, JobStatus.DELIVERING),
-            (JobStatus.GENERATING, JobStatus.GENERATING),
-            (JobStatus.DELIVERING, JobStatus.DELIVERING),
-        ):
-            query: dict[str, object] = {"job_type": self.job_type, "status": old.value}
-            if old in (JobStatus.QUEUED, JobStatus.READY_TO_DELIVER):
-                query["next_attempt_at"] = {"$lte": now}
-            else:
-                query["$or"] = [
-                    {"lease_expires_at": {"$lte": now}},
-                    {"lease_expires_at": None},
-                    {"lease_expires_at": {"$exists": False}},
-                ]
-            while True:
-                record = await SummaryJob.get_pymongo_collection().find_one_and_update(
-                    query,
-                    {
-                        "$set": {
-                            "status": new.value,
-                            "claimed_by": self.worker_id,
-                            "claimed_at": now,
-                            "lease_expires_at": now + _JOB_LEASE_DURATION,
-                        }
-                    },
-                    return_document=ReturnDocument.AFTER,
-                )
-                if record is None:
-                    break
-                claimed.append(SummaryJob.model_validate(record))
-        return claimed
+        query: dict[str, object] = {
+            "job_type": self.job_type,
+            "$or": [
+                {"status": waiting.value, "next_attempt_at": {"$lte": now}},
+                {
+                    "status": active.value,
+                    "$or": [
+                        {"lease_expires_at": {"$lte": now}},
+                        {"lease_expires_at": None},
+                        {"lease_expires_at": {"$exists": False}},
+                    ],
+                },
+            ],
+        }
+        if skipped_videos:
+            query["$nor"] = [
+                {"source": source, "video_id": video_id}
+                for source, video_id in skipped_videos
+            ]
+        return await SummaryJob.get_pymongo_collection().find_one_and_update(
+            query,
+            {
+                "$set": {
+                    "status": active.value,
+                    "claimed_by": self.worker_id,
+                    "claimed_at": now,
+                    "lease_expires_at": now + _JOB_LEASE_DURATION,
+                }
+            },
+            sort=[("next_attempt_at", 1), ("_id", 1)],
+            return_document=ReturnDocument.AFTER,
+        )
 
     async def save_owned(self, job: SummaryJob) -> bool:
         """Persist a job's fields while its record still matches this worker.
@@ -134,6 +181,35 @@ class SummaryJobService:
             job: Job whose claim will be cleared on the next successful save.
         """
         job.claimed_by = job.claimed_at = job.lease_expires_at = None
+
+    async def release_claims(self) -> None:
+        """Let another worker continue this worker's running jobs at once.
+
+        Call this only when the worker is stopping. Jobs keep their phase and saved
+        progress. Log a failure instead of raising it, because the claims expire anyway.
+        """
+        unclaimed = {"claimed_by": None, "claimed_at": None, "lease_expires_at": None}
+        try:
+            async with asyncio.timeout(_RELEASE_TIMEOUT_SECONDS):
+                await SummaryJob.get_pymongo_collection().update_many(
+                    {
+                        "job_type": self.job_type,
+                        "claimed_by": self.worker_id,
+                        "status": {
+                            "$in": [
+                                JobStatus.GENERATING.value,
+                                JobStatus.DELIVERING.value,
+                            ]
+                        },
+                    },
+                    {"$set": unclaimed},
+                )
+        except Exception as exc:  # noqa: BLE001 - shutdown must continue
+            self.logger.warning(
+                "Could not release running summary jobs (%s); they resume after their "
+                "claims expire",
+                type(exc).__name__,
+            )
 
     async def renew(self, job: SummaryJob) -> bool:
         """Extend a matching job lease from the current UTC time.
@@ -217,6 +293,51 @@ class SummaryJobService:
         job.delivery_retry_count = 0
         job.status = JobStatus.READY_TO_DELIVER
         job.next_attempt_at = datetime.now(UTC)
+
+    async def fail_generation(
+        self,
+        job: SummaryJob,
+        exc: Exception,
+        describe: Callable[[], str],
+        save: Callable[[SummaryJob], Awaitable[bool]] | None = None,
+        *,
+        permanent: bool = False,
+        allow_youtube_fallback: bool = False,
+    ) -> bool:
+        """Schedule another attempt or prepare a notice, then release and save the job.
+
+        Args:
+            job: Job whose generation failed.
+            exc: Error to record.
+            describe: Builds the notice from the updated job if no attempts remain.
+            save: Optional persistence callback. Defaults to the ownership-checked save.
+            permanent: Whether to stop without another attempt.
+            allow_youtube_fallback: Whether exhausted native attempts may switch to
+                audio.
+
+        Returns:
+            Whether the resulting state was saved while still owned.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the save fails.
+        """
+        if source_failure(
+            job,
+            exc,
+            self.config,
+            permanent=permanent,
+            allow_youtube_fallback=allow_youtube_fallback,
+        ):
+            self.prepare_failure(job, describe())
+        self.release(job)
+        return await (save or self.save_owned)(job)
+
+    @staticmethod
+    def mark_generated(job: SummaryJob) -> None:
+        """Mark generated output as ready to deliver in memory."""
+        job.generated_at = datetime.now(UTC)
+        job.status = JobStatus.READY_TO_DELIVER
+        job.last_error = None
 
     async def deliver[ChannelT](
         self,

@@ -4,6 +4,8 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager
+from pathlib import Path
 
 import httpx
 from notebooklm import ChatError, NotebookLMClient, SourceAddError
@@ -180,14 +182,12 @@ class NotebookLMSummaryService:
                 fails, or a NotebookLM answer needs to be retried.
             PermanentSummaryError: If the request is invalid or generation produces
                 unusable data.
-            TwitchAudioError: If Twitch audio cannot be prepared.
-            XSpaceAudioError: If Space replay audio cannot be prepared.
-            GenericMediaError: If generic or fallback audio cannot be prepared.
+            MediaError: If audio for an upload cannot be prepared.
             notebooklm.NotebookLMError: If an unclassified NotebookLM error propagates.
             pymongo.errors.PyMongoError: If a cache read or write fails.
         """
         try:
-            details = await get_topic_details_all(
+            return await get_topic_details_all(
                 self.client,
                 ref,
                 use_youtube_audio=use_youtube_audio,
@@ -226,9 +226,6 @@ class NotebookLMSummaryService:
                 error_type=type(exc).__name__,
             )
             raise PermanentSummaryError(str(exc)) from exc
-        return [
-            Topic(name=item["topic_name"], detail=item["detail"]) for item in details
-        ]
 
 
 def _topic_boundaries(topics: list[Topic], topic_index: int) -> dict[str, str]:
@@ -361,6 +358,29 @@ def _clean_topic_detail(answer: str) -> str:
     return detail
 
 
+def _audio_upload(
+    ref: VideoRef, *, use_youtube_audio: bool
+) -> tuple[AbstractAsyncContextManager[Path], str] | None:
+    """Choose the audio download and source title for media NotebookLM cannot open.
+
+    Args:
+        ref: Media reference to add to a notebook.
+        use_youtube_audio: Whether to upload YouTube audio instead of its link.
+
+    Returns:
+        Unstarted download and title, or ``None`` when the link can be added directly.
+    """
+    if ref.source == "twitch":
+        return download_twitch_audio(ref), f"Twitch VOD {ref.video_id}"
+    if ref.source == "x_space":
+        return download_x_space_audio(ref), f"X Space {ref.video_id}"
+    if ref.source == "yt_dlp":
+        return download_generic_audio(ref), "Media"
+    if use_youtube_audio:
+        return download_generic_audio(ref), f"YouTube video {ref.video_id}"
+    return None
+
+
 async def _create_notebook_with_source(
     client: NotebookLMClient,
     ref: VideoRef,
@@ -384,51 +404,27 @@ async def _create_notebook_with_source(
     Raises:
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If notebook creation or source attachment fails.
-        TwitchAudioError: If Twitch VOD audio cannot be prepared.
-        XSpaceAudioError: If Space replay audio cannot be prepared.
-        GenericMediaError: If generic or fallback audio cannot be prepared.
+        MediaError: If audio for an upload cannot be prepared.
         OSError: If a file operation fails.
     """
     video_link = build_video_url(ref)
     async with quota_guard(client):
         notebook = await client.notebooks.create(video_link)
         try:
-            if ref.source == "twitch":
-                async with download_twitch_audio(ref) as audio:
-                    await client.sources.add_file(
-                        notebook.id,
-                        audio,
-                        mime_type="audio/mp4",
-                        wait=True,
-                        wait_timeout=_SOURCE_UPLOAD_TIMEOUT_SECONDS,
-                        title=f"Twitch VOD {ref.video_id}",
-                    )
-            elif ref.source == "x_space":
-                async with download_x_space_audio(ref) as audio:
-                    await client.sources.add_file(
-                        notebook.id,
-                        audio,
-                        mime_type="audio/mp4",
-                        wait=True,
-                        wait_timeout=_SOURCE_UPLOAD_TIMEOUT_SECONDS,
-                        title=f"X Space {ref.video_id}",
-                    )
-            elif ref.source == "yt_dlp" or (
-                ref.source == "youtube" and use_youtube_audio
-            ):
-                async with download_generic_audio(ref) as audio:
-                    await client.sources.add_file(
-                        notebook.id,
-                        audio,
-                        mime_type="audio/mp4",
-                        wait=True,
-                        wait_timeout=_SOURCE_UPLOAD_TIMEOUT_SECONDS,
-                        title=f"YouTube video {ref.video_id}"
-                        if ref.source == "youtube"
-                        else "Media",
-                    )
-            else:
+            upload = _audio_upload(ref, use_youtube_audio=use_youtube_audio)
+            if upload is None:
                 await client.sources.add_url(notebook.id, video_link)
+            else:
+                download, title = upload
+                async with download as audio:
+                    await client.sources.add_file(
+                        notebook.id,
+                        audio,
+                        mime_type="audio/mp4",
+                        wait=True,
+                        wait_timeout=_SOURCE_UPLOAD_TIMEOUT_SECONDS,
+                        title=title,
+                    )
         except Exception:
             await _safe_delete_notebook(client, notebook.id)
             raise
@@ -532,9 +528,7 @@ async def _get_or_create_topic_list(
             invalid.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
-        TwitchAudioError: If Twitch audio cannot be prepared.
-        XSpaceAudioError: If Space audio cannot be prepared.
-        GenericMediaError: If generic or fallback audio cannot be prepared.
+        MediaError: If audio for an upload cannot be prepared.
         pymongo.errors.PyMongoError: If a cache read or write fails.
         OSError: If a file operation fails.
     """
@@ -617,9 +611,7 @@ async def get_topic_list(
             budget.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
-        TwitchAudioError: If Twitch audio cannot be prepared.
-        XSpaceAudioError: If Space audio cannot be prepared.
-        GenericMediaError: If generic or fallback audio cannot be prepared.
+        MediaError: If audio for an upload cannot be prepared.
         pymongo.errors.PyMongoError: If a cache read or write fails.
         OSError: If a file operation fails.
     """
@@ -643,7 +635,7 @@ async def get_topic_details(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
-):
+) -> Topic:
     """Read or generate the explanation for a single topic.
 
     Save newly generated detail in the language-specific cache and attempt to delete any
@@ -657,7 +649,7 @@ async def get_topic_details(
         config: Language and source preparation options. Defaults to runtime settings.
 
     Returns:
-        Mapping with ``topic_name`` and ``detail`` strings for the selected topic.
+        Copy of the selected topic with its detail.
 
     Raises:
         IndexError: If the topic index falls outside the topic list.
@@ -667,9 +659,7 @@ async def get_topic_details(
             budget.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
-        TwitchAudioError: If Twitch audio cannot be prepared.
-        XSpaceAudioError: If Space audio cannot be prepared.
-        GenericMediaError: If generic or fallback audio cannot be prepared.
+        MediaError: If audio for an upload cannot be prepared.
         pymongo.errors.PyMongoError: If a cache read or write fails.
         OSError: If a file operation fails.
     """
@@ -684,10 +674,7 @@ async def get_topic_details(
 
         if topics[topic_index].detail:
             logger.info("Topic details already exist in database, returning...")
-            return {
-                "topic_name": topics[topic_index].name,
-                "detail": topics[topic_index].detail,
-            }
+            return topics[topic_index].model_copy()
 
         if notebook is None:
             notebook = await _create_notebook_with_source(
@@ -710,10 +697,7 @@ async def get_topic_details(
         detail = _clean_topic_detail(response.answer)
         await video.set({f"topics.{topic_index}.detail": detail})
         logger.info("Topic detail saved to database.")
-        return {
-            "topic_name": topics[topic_index].name,
-            "detail": detail,
-        }
+        return Topic(name=topics[topic_index].name, detail=detail)
     finally:
         if notebook is not None:
             await _safe_delete_notebook(client, notebook.id)
@@ -726,7 +710,7 @@ async def get_topic_details_all(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
-):
+) -> list[Topic]:
     """Return details for all topics, filling in missing explanations.
 
     Reuse saved details and write newly generated details in one update, even if
@@ -739,7 +723,7 @@ async def get_topic_details_all(
         config: Language and source preparation options. Defaults to runtime settings.
 
     Returns:
-        Ordered list of mappings with ``topic_name`` and ``detail`` strings.
+        Ordered copies of the topics with their details.
 
     Raises:
         InvalidSummaryResponse: If topics are invalid or a generated detail contains
@@ -748,9 +732,7 @@ async def get_topic_details_all(
             budget.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
-        TwitchAudioError: If Twitch audio cannot be prepared.
-        XSpaceAudioError: If Space audio cannot be prepared.
-        GenericMediaError: If generic or fallback audio cannot be prepared.
+        MediaError: If audio for an upload cannot be prepared.
         pymongo.errors.PyMongoError: If a cache read or write fails.
         OSError: If a file operation fails.
     """
@@ -787,7 +769,7 @@ async def get_topic_details_all(
                 detail = _clean_topic_detail(response.answer)
                 detail_updates[f"topics.{i}.detail"] = detail
 
-            results.append({"topic_name": topic.name, "detail": detail})
+            results.append(Topic(name=topic.name, detail=detail))
 
         generation_complete = True
         return results

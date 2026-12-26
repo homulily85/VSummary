@@ -252,20 +252,6 @@ def runtime_config(settings: object | None = None) -> RuntimeConfig:
     )
 
 
-def configured_auto_summary_channel_id(
-    settings: RuntimeConfig | None = None,
-) -> int | None:
-    """Look up the injected automatic-summary destination.
-
-    Args:
-        settings: Operational settings, or ``None`` to use defaults.
-
-    Returns:
-        Discord channel ID, or ``None`` when no channel is configured.
-    """
-    return runtime_config(settings).auto_summary_channel_id
-
-
 def _required(values: Mapping[str, str | None], name: str) -> str:
     """Read and trim a required credential.
 

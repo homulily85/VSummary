@@ -6,30 +6,45 @@ import math
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import httpx
 from notebooklm import NotebookLMError, RateLimitError
 from notebooklm.types import UsageWindowKind
+
+from vsummary.services.notebook_login import (
+    GenerationDeferred,
+    check_login,
+    login_status,
+)
 
 logger = logging.getLogger(__name__)
 QUOTA_TIMEOUT_SECONDS = 60
 QUOTA_RECHECK_SECONDS = 300
+# notebooklm-py raises the raw HTTP error when it cannot recover a rejected login.
+NOTEBOOK_ERRORS = (NotebookLMError, httpx.HTTPStatusError)
 
 
-class NotebookQuotaExceeded(Exception):
-    """Defer generation without consuming the job's retry budget."""
+class NotebookQuotaExceeded(GenerationDeferred):
+    """Defer generation until the exhausted quota resets."""
 
     def __init__(self, retry_at: datetime):
-        self.retry_at = retry_at
-        super().__init__(f"NotebookLM quota exhausted; retry at {retry_at.isoformat()}")
+        super().__init__("NotebookLM quota exhausted", retry_at)
 
 
 async def check_quota(client) -> None:
-    """Raise a deferral for exhausted windows; allow work if metering is unavailable."""
+    """Raise a deferral for an expired login or exhausted quota.
+
+    Allow work if metering is unavailable.
+    """
+    login_status.raise_if_paused()
     try:
         async with asyncio.timeout(QUOTA_TIMEOUT_SECONDS):
             usage = await client.settings.get_usage()
-    except (NotebookLMError, TimeoutError) as exc:
+    except (*NOTEBOOK_ERRORS, TimeoutError) as exc:
+        if not isinstance(exc, TimeoutError):
+            await check_login(client, exc)
         logger.warning("Could not read NotebookLM quota (%s).", type(exc).__name__)
         return
+    login_status.mark_working()
     if not usage.enabled:
         return
     if not usage.available:
@@ -55,7 +70,7 @@ async def quota_guard(client):
     await check_quota(client)
     try:
         yield
-    except NotebookLMError as exc:
+    except NOTEBOOK_ERRORS as exc:
         await check_quota(client)
         if isinstance(exc, RateLimitError):
             delay = exc.retry_after

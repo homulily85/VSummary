@@ -5,6 +5,10 @@ and `/detail`, this covers the queued confirmation and immediate errors; the
 finished results, and notices for jobs that fail later, are posted publicly in the
 channel.
 
+If another job, such as an automatic summary, is already using the recording, the
+confirmation says so. Your request starts after that job finishes and reuses any saved
+results.
+
 If the bot lacks a permission it needs in the channel, `/topics` and `/detail`
 reply privately with the missing permissions and queue nothing. `/detail` without
 `topic_index` also needs **Create Public Threads** and **Send Messages in Threads**.

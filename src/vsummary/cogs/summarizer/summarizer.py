@@ -13,8 +13,8 @@ from vsummary.model.channel import (
     ManualSummaryOperation,
     SummaryJob,
 )
+from vsummary.util.audio import MediaError
 from vsummary.util.discord import send_limited, split_message
-from vsummary.util.generic_media import GenericMediaError
 from vsummary.util.permissions import missing_permissions
 from vsummary.util.video import (
     VIDEO_SOURCE_LABELS,
@@ -160,6 +160,36 @@ class Summarizer(commands.Cog):
         )
         return True
 
+    async def _confirm_queued(
+        self,
+        interaction: discord.Interaction,
+        ref: VideoRef,
+        result: str,
+        *,
+        busy: bool,
+    ):
+        """Privately confirm a queued request and explain a wait for a busy recording.
+
+        Args:
+            interaction: Deferred Discord request.
+            ref: Requested recording.
+            result: Queued output and its verb, such as ``topics are``.
+            busy: Whether another job was using the recording.
+
+        Raises:
+            discord.HTTPException: If the follow-up fails.
+        """
+        message = (
+            f"{VIDEO_SOURCE_LABELS[ref.source]} {result} queued and will be posted "
+            "here."
+        )
+        if busy:
+            message += (
+                " Another job is using this recording, so yours will start after that "
+                "one finishes."
+            )
+        await send_limited(self.bot, interaction.followup.send, message, ephemeral=True)
+
     @app_commands.command(name="topics", description="Get topic list from a video.")
     @app_commands.describe(
         video_url_or_id=(
@@ -191,23 +221,19 @@ class Summarizer(commands.Cog):
 
         try:
             ref = await _resolve_manual_source(video_url_or_id)
+            # Check first, because the worker may start this job before the reply.
+            busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
             await self.bot.get_cog("ManualSummary").enqueue(
                 ref=ref,
                 operation=ManualSummaryOperation.TOPICS,
                 channel_id=interaction.channel_id,
                 requester_id=interaction.user.id,
             )
-            source_label = VIDEO_SOURCE_LABELS[ref.source]
-            await send_limited(
-                self.bot,
-                interaction.followup.send,
-                f"{source_label} topics are queued and will be posted here.",
-                ephemeral=True,
-            )
+            await self._confirm_queued(interaction, ref, "topics are", busy=busy)
         except (
             UnsupportedVideoSource,
             XSpaceResolutionError,
-            GenericMediaError,
+            MediaError,
         ) as exc:
             await send_limited(
                 self.bot, interaction.followup.send, str(exc), ephemeral=True
@@ -255,6 +281,8 @@ class Summarizer(commands.Cog):
                 if topic_index is None
                 else ManualSummaryOperation.DETAIL_ONE
             )
+            # Check first, because the worker may start this job before the reply.
+            busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
             await self.bot.get_cog("ManualSummary").enqueue(
                 ref=ref,
                 operation=operation,
@@ -262,17 +290,11 @@ class Summarizer(commands.Cog):
                 channel_id=interaction.channel_id,
                 requester_id=interaction.user.id,
             )
-            source_label = VIDEO_SOURCE_LABELS[ref.source]
-            await send_limited(
-                self.bot,
-                interaction.followup.send,
-                f"{source_label} summary is queued and will be posted here.",
-                ephemeral=True,
-            )
+            await self._confirm_queued(interaction, ref, "summary is", busy=busy)
         except (
             UnsupportedVideoSource,
             XSpaceResolutionError,
-            GenericMediaError,
+            MediaError,
         ) as exc:
             await send_limited(
                 self.bot, interaction.followup.send, str(exc), ephemeral=True

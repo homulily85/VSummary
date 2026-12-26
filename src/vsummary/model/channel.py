@@ -37,30 +37,48 @@ class FollowedChannel(Document):
     Attributes:
         channel_id: Unique Holodex/YouTube channel identifier.
         name: Display name captured when the channel was followed.
-        added_at: UTC subscription time used as the exclusive lower bound for polling.
+        added_at: UTC subscription time. Earlier streams are never summarized.
+        last_polled_at: UTC start of the last successful poll, or ``None`` before one.
     """
 
     channel_id: str
     name: str
     added_at: datetime
+    last_polled_at: datetime | None = None
 
-    @field_validator("added_at")
+    @field_validator("added_at", "last_polled_at")
     @classmethod
-    def require_added_at_timezone(cls, value: datetime) -> datetime:
-        """Normalize the subscription timestamp to UTC.
+    def require_timezone(cls, value: datetime | None) -> datetime | None:
+        """Normalize a populated timestamp to UTC.
 
         Args:
-            value: Subscription timestamp supplied during validation.
+            value: Timestamp or ``None`` for a channel that has not been polled.
 
         Returns:
-            Timestamp representing the same instant in UTC.
+            Timestamp in UTC, or ``None`` when unset.
 
         Raises:
             ValueError: If the timestamp has no timezone.
         """
+        if value is None:
+            return None
         if value.tzinfo is None:
-            raise ValueError("added_at must be timezone-aware")
+            raise ValueError("channel timestamps must be timezone-aware")
         return value.astimezone(UTC)
+
+    async def record_poll(self, polled_at: datetime) -> None:
+        """Save the start of a successful poll unless the channel was removed.
+
+        Args:
+            polled_at: UTC time when the poll started.
+
+        Raises:
+            pymongo.errors.PyMongoError: If MongoDB cannot complete the update.
+        """
+        await self.get_pymongo_collection().update_one(
+            {"_id": self.id}, {"$set": {"last_polled_at": polled_at}}
+        )
+        self.last_polled_at = polled_at
 
     class Settings:
         """Configure the collection name and unique channel index."""

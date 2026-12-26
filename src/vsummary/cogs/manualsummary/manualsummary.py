@@ -14,7 +14,7 @@ from vsummary.model.channel import (
     SummaryJob,
 )
 from vsummary.model.video import Topic
-from vsummary.services.notebook_quota import NotebookQuotaExceeded
+from vsummary.services.notebook_login import NotebookLoginExpired
 from vsummary.services.result_cards import (
     escape_display_text,
     format_detail_chunks,
@@ -28,31 +28,23 @@ from vsummary.services.result_cards import (
     video_title,
     video_url,
 )
+from vsummary.services.summary_generation import generate_for_job
 from vsummary.services.summary_jobs import SummaryJobService
-from vsummary.services.summary_retry import delivery_failure, source_failure
+from vsummary.services.summary_retry import AudioFallbackDisabledError
 from vsummary.settings import RuntimeConfig, Settings, runtime_config
 from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited
-from vsummary.util.generic_media import (
-    GenericMediaError,
-    GenericMediaUnavailableError,
-    inspect_generic_media,
-)
+from vsummary.util.generic_media import inspect_generic_media
 from vsummary.util.summarizer import (
-    PermanentSummaryError,
-    TransientSummaryError,
     get_topic_details,
     get_topic_details_all,
     get_topic_list,
-    retry_invalid_summary_response,
 )
-from vsummary.util.twitch import TwitchAudioError, TwitchAudioUnavailableError
 from vsummary.util.video import VideoRef
 from vsummary.util.video_metadata import (
     VideoMetadata,
     VideoMetadataError,
     get_video_metadata,
 )
-from vsummary.util.x_space import XSpaceAudioError, XSpaceAudioUnavailableError
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
@@ -125,13 +117,21 @@ class ManualSummary(commands.Cog):
         self.worker_loop.cancel()
 
     async def close(self):
-        """Request cancellation of the manual worker during application shutdown."""
+        """Stop the worker at shutdown and release its job for the next start."""
+        # Cancel first, so the worker cannot claim or save anything after the release.
         self.worker_loop.cancel()
+        await self.jobs.release_claims()
 
     @tasks.loop(seconds=10)
     async def worker_loop(self):
-        """Run one poll of the durable manual-job queue."""
-        await self.process_due_jobs()
+        """Run one poll of the durable manual-job queue, logging any failure."""
+        # discord.py ends a loop for good when most errors escape it.
+        try:
+            await self.process_due_jobs()
+        except Exception:
+            logger.exception(
+                "Could not process manual jobs; trying again at the next poll"
+            )
 
     @worker_loop.before_loop
     async def before_worker_loop(self):
@@ -168,7 +168,7 @@ class ManualSummary(commands.Cog):
             Persisted manual job with any available display metadata.
 
         Raises:
-            GenericMediaError: If generic media cannot be validated or inspected.
+            MediaError: If generic media cannot be validated or inspected.
             UnsupportedVideoSource: If the reference cannot be turned into a supported
                 URL.
             pydantic.ValidationError: If the proposed job does not pass model
@@ -197,15 +197,14 @@ class ManualSummary(commands.Cog):
         return job
 
     async def process_due_jobs(self):
-        """Claim due manual jobs and advance each independently.
+        """Claim and advance due manual jobs one at a time.
 
-        Log per-job failures and continue with the remaining claimed jobs.
+        A job stays queued until its turn. Log per-job failures and continue.
 
         Raises:
             pymongo.errors.PyMongoError: If claiming due jobs fails.
-            pydantic.ValidationError: If a claimed job fails model validation.
         """
-        for job in await self._claim_due_jobs():
+        while (job := await self._claim_next_job()) is not None:
             try:
                 await self._process(job)
             except Exception:
@@ -214,17 +213,19 @@ class ManualSummary(commands.Cog):
                     extra={"context": {"job_id": str(job.id)}},
                 )
 
-    async def _claim_due_jobs(self):
-        """Claim due manual jobs and reclaim work with an expired or absent lease.
+    async def _claim_next_job(self):
+        """Claim the next manual job, including one with an expired or absent lease.
+
+        Leave jobs queued while the automatic worker uses their video, so they do not
+        hold up requests for other videos.
 
         Returns:
-            Claimed jobs to generate or deliver.
+            Claimed job to generate or deliver, or ``None`` if none is due.
 
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
-            pydantic.ValidationError: If a claimed job fails model validation.
         """
-        return await self.jobs.claim_due_jobs()
+        return await self.jobs.claim_next_job(self.bot.video_work.busy_videos())
 
     async def _process(self, job):
         """Advance one manual job under a renewable lease.
@@ -251,121 +252,81 @@ class ManualSummary(commands.Cog):
     async def _generate(self, job: SummaryJob):
         """Build and save the manual job's Discord delivery payload.
 
-        Generate under the per-video lock. Convert an invalid topic index into a
-        delivery message and route source failures through retry or terminal-notice
-        handling.
-
         Args:
             job: Claimed job to populate with delivery chunks and generation state.
 
         Raises:
-            UnsupportedVideoSource: If a metadata lookup cannot build a URL.
             pymongo.errors.PyMongoError: If job state cannot be persisted.
         """
-        use_youtube_audio = job.source == "youtube" and job.youtube_audio_fallback
-        if use_youtube_audio and not self.config.youtube_yt_dlp_fallback_enabled:
-            job.last_error = "YouTube audio fallback is disabled."
-            self.jobs.prepare_failure(job, job.last_error)
-            self._release(job)
-            await self._save(job)
-            return
-        generation_options = {"config": self.config}
-        if use_youtube_audio:
-            generation_options["use_youtube_audio"] = True
-        ref = VideoRef(
-            source=job.source,
-            video_id=job.video_id,
-            url=job.source_url,
+
+        async def prepare(ref: VideoRef) -> bool:
+            """Load the display metadata that detail cards need."""
+            if job.operation != ManualSummaryOperation.TOPICS:
+                metadata = self._stored_metadata(job) or await self._load_metadata(ref)
+                if metadata is not None:
+                    job.title = metadata.title
+                    job.channel_name = metadata.channel_name
+            return True
+
+        async def build(ref: VideoRef, **options) -> list[str]:
+            """Generate the requested chunks, or explain an invalid topic number."""
+            try:
+                return await self._build_chunks(job, ref, **options)
+            except IndexError:
+                return [f"Invalid topic index: {(job.topic_index or 0) + 1}"]
+
+        chunks = await generate_for_job(
+            job,
+            build,
+            self._fail,
+            config=self.config,
+            video_work=self.bot.video_work,
+            prepare=prepare,
         )
-        metadata = self._stored_metadata(job)
-        if job.operation != ManualSummaryOperation.TOPICS:
-            metadata = metadata or await self._load_metadata(ref)
-            if metadata is not None:
-                job.title = metadata.title
-                job.channel_name = metadata.channel_name
-
-        async def generate_delivery_chunks():
-            """Generate and format the output requested by the enclosing job.
-
-            Returns:
-                Discord-sized chunks containing the requested topics or details.
-
-            Raises:
-                IndexError: If a requested topic index is outside the generated list.
-                SummaryServiceError: If generation fails with a classified summary
-                    error.
-                notebooklm.NotebookLMError: If a NotebookLM request fails.
-                pymongo.errors.PyMongoError: If a cache read or write fails.
-            """
-            if job.operation == ManualSummaryOperation.TOPICS:
-                topics = await get_topic_list(
-                    self.bot.notebook_client, ref, **generation_options
-                )
-                pages = _format_topic_pages(topics)
-                job.topic_count = len(topics)
-                return pages
-            if job.operation == ManualSummaryOperation.DETAIL_ONE:
-                detail = await get_topic_details(
-                    self.bot.notebook_client,
-                    ref,
-                    job.topic_index or 0,
-                    **generation_options,
-                )
-                chunks, job.detail_headings = format_detail_chunks(
-                    [self._as_topic(detail)], (job.topic_index or 0) + 1
-                )
-                return chunks
-
-            details = await get_topic_details_all(
-                self.bot.notebook_client, ref, **generation_options
-            )
-            chunks, job.detail_headings = format_detail_chunks(
-                [self._as_topic(detail) for detail in details]
-            )
-            return chunks
-
-        try:
-            async with self.bot.video_work.for_video(ref):
-                job.delivery_chunks = (
-                    await generate_delivery_chunks()
-                    if use_youtube_audio
-                    else await retry_invalid_summary_response(
-                        generate_delivery_chunks,
-                        retries=self.config.invalid_summary_retries,
-                    )
-                )
-        except NotebookQuotaExceeded as exc:
-            await self._fail(job, exc)
+        if chunks is None:
             return
-        except IndexError:
-            job.delivery_chunks = [f"Invalid topic index: {(job.topic_index or 0) + 1}"]
-        except (
-            TwitchAudioUnavailableError,
-            XSpaceAudioUnavailableError,
-            GenericMediaUnavailableError,
-        ) as exc:
-            await self._fail(job, exc, permanent=True)
-            return
-        except (
-            TwitchAudioError,
-            XSpaceAudioError,
-            GenericMediaError,
-            TransientSummaryError,
-        ) as exc:
-            await self._fail(job, exc, allow_youtube_fallback=True)
-            return
-        except PermanentSummaryError as exc:
-            await self._fail(job, exc, permanent=True)
-            return
-        except Exception as exc:  # noqa: BLE001 - source backends vary
-            await self._fail(job, exc, allow_youtube_fallback=True)
-            return
-        job.status = JobStatus.READY_TO_DELIVER
-        job.generated_at = datetime.now(UTC)
+        job.delivery_chunks = chunks
         job.delivery_chunk_index = 0
-        job.last_error = None
+        self.jobs.mark_generated(job)
         if not await self._save(job):
             job.claimed_by = None
+
+    async def _build_chunks(
+        self, job: SummaryJob, ref: VideoRef, **options
+    ) -> list[str]:
+        """Generate and format the output requested by a manual job.
+
+        Args:
+            job: Manual job whose topic count or detail headings are updated.
+            ref: Media reference to summarize.
+            **options: Source options passed to the summary functions.
+
+        Returns:
+            Discord-sized chunks containing the topics or details.
+
+        Raises:
+            IndexError: If the requested topic does not exist.
+            SummaryServiceError: If generation fails with a classified summary error.
+            MediaError: If audio for an upload cannot be prepared.
+            notebooklm.NotebookLMError: If a NotebookLM request fails.
+            pymongo.errors.PyMongoError: If a cache read or write fails.
+        """
+        client = self.bot.notebook_client
+        options["config"] = self.config
+        if job.operation == ManualSummaryOperation.TOPICS:
+            topics = await get_topic_list(client, ref, **options)
+            pages = _format_topic_pages(topics)
+            job.topic_count = len(topics)
+            return pages
+        first_number = 1
+        if job.operation == ManualSummaryOperation.DETAIL_ONE:
+            topic_index = job.topic_index or 0
+            first_number = topic_index + 1
+            topics = [await get_topic_details(client, ref, topic_index, **options)]
+        else:
+            topics = await get_topic_details_all(client, ref, **options)
+        chunks, job.detail_headings = format_detail_chunks(topics, first_number)
+        return chunks
 
     async def _deliver(self, job: SummaryJob):
         """Deliver saved chunks to the originating Discord channel.
@@ -468,11 +429,6 @@ class ManualSummary(commands.Cog):
             header += source
         await send_card(self.bot, channel, embed, header + body)
 
-    @staticmethod
-    def _as_topic(detail) -> Topic:
-        """Convert a generated detail mapping to a topic."""
-        return Topic(name=detail["topic_name"], detail=detail["detail"])
-
     async def _fail(self, job, exc, *, permanent=False, allow_youtube_fallback=False):
         """Record a source failure, schedule the next action, and release the lease.
 
@@ -489,50 +445,25 @@ class ManualSummary(commands.Cog):
         Raises:
             pymongo.errors.PyMongoError: If the save fails.
         """
-        logger.error(
-            "Manual summary failed: %s",
-            exc,
-            exc_info=(type(exc), exc, exc.__traceback__),
-            extra={"context": {"source": job.source, "video_id": job.video_id}},
-        )
-        terminal = source_failure(
+        # The expired login has already been reported once for all jobs.
+        if isinstance(exc, (AudioFallbackDisabledError, NotebookLoginExpired)):
+            notice = str(exc)
+        else:
+            notice = f"Could not summarize the requested media: {str(exc)[:1500]}"
+            logger.error(
+                "Manual summary failed: %s",
+                exc,
+                exc_info=exc,
+                extra={"context": {"source": job.source, "video_id": job.video_id}},
+            )
+        return await self.jobs.fail_generation(
             job,
             exc,
-            self.config,
+            lambda: notice,
+            self._save,
             permanent=permanent,
             allow_youtube_fallback=allow_youtube_fallback,
         )
-        if terminal:
-            self.jobs.prepare_failure(
-                job, f"Could not summarize the requested media: {str(exc)[:1500]}"
-            )
-        self._release(job)
-        return await self._save(job)
-
-    async def _delivery_failure(self, job, exc):
-        """Record a delivery failure and save the updated state after releasing the lease.
-
-        Args:
-            job: Manual job with saved delivery progress.
-            exc: Exception from the delivery attempt.
-
-        Returns:
-            Whether the resulting job state was saved while still owned.
-
-        Raises:
-            pymongo.errors.PyMongoError: If the save fails.
-        """
-        delivery_failure(job, exc, self.config)
-        self._release(job)
-        return await self._save(job)
-
-    def _release(self, job):
-        """Clear the in-memory claim on a manual job.
-
-        Args:
-            job: Job whose lease fields should be cleared.
-        """
-        SummaryJobService.release(job)
 
     @staticmethod
     def _stored_metadata(job: SummaryJob) -> VideoMetadata | None:

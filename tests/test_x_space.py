@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 import pytest
 import yt_dlp
 
+from vsummary.util import audio
 from vsummary.util.video import VideoRef
 
 SPACE_ID = "1OwxWwQOPlNxQ"
@@ -182,7 +183,7 @@ def test_download_x_space_audio_has_no_duration_limit_but_rejects_oversized_audi
 ):
     from vsummary.util import x_space
 
-    monkeypatch.setattr(x_space.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/ffmpeg")
     downloader = MagicMock()
     downloader.__enter__.return_value = downloader
     downloader.extract_info.return_value = {
@@ -194,22 +195,24 @@ def test_download_x_space_audio_has_no_duration_limit_but_rejects_oversized_audi
     }
     output = Path(tmp_path) / f"{SPACE_ID}.m4a"
     output.write_bytes(b"audio")
-    monkeypatch.setattr(x_space.yt_dlp, "YoutubeDL", lambda _: downloader)
-    monkeypatch.setattr(x_space, "MAX_AUDIO_BYTES", 1)
+    monkeypatch.setattr("yt_dlp.YoutubeDL", lambda _: downloader)
+    monkeypatch.setattr(audio, "MAX_AUDIO_BYTES", 1)
 
-    with pytest.raises(x_space.XSpaceAudioUnavailableError, match="upload limit"):
+    with pytest.raises(audio.MediaUnavailableError, match="upload limit"):
         x_space._download(
             f"https://x.com/i/spaces/{SPACE_ID}",
             str(tmp_path),
         )
 
-    downloader.download.assert_called_once_with([f"https://x.com/i/spaces/{SPACE_ID}"])
+    downloader.process_info.assert_called_once_with(
+        downloader.extract_info.return_value
+    )
 
 
 def test_download_x_space_audio_preserves_conversion_errors(monkeypatch, tmp_path):
     from vsummary.util import x_space
 
-    monkeypatch.setattr(x_space.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/ffmpeg")
     downloader = MagicMock()
     downloader.__enter__.return_value = downloader
     downloader.extract_info.return_value = {
@@ -218,13 +221,13 @@ def test_download_x_space_audio_preserves_conversion_errors(monkeypatch, tmp_pat
         "live_status": "was_live",
         "formats": [{"url": "https://media.example/space.m3u8"}],
     }
-    downloader.download.side_effect = yt_dlp.utils.DownloadError(
+    downloader.process_info.side_effect = yt_dlp.utils.DownloadError(
         "ERROR: Postprocessing: Conversion failed!"
     )
-    monkeypatch.setattr(x_space.yt_dlp, "YoutubeDL", lambda _: downloader)
+    monkeypatch.setattr("yt_dlp.YoutubeDL", lambda _: downloader)
 
     with pytest.raises(
-        x_space.XSpaceAudioUnavailableError,
+        audio.MediaError,
         match="Postprocessing: Conversion failed!",
     ):
         x_space._download(f"https://x.com/i/spaces/{SPACE_ID}", str(tmp_path))
@@ -233,7 +236,7 @@ def test_download_x_space_audio_preserves_conversion_errors(monkeypatch, tmp_pat
 def test_download_x_space_audio_requires_ffmpeg(monkeypatch, tmp_path):
     from vsummary.util import x_space
 
-    monkeypatch.setattr(x_space.shutil, "which", lambda _: None)
+    monkeypatch.setattr("shutil.which", lambda _: None)
 
-    with pytest.raises(x_space.XSpaceAudioUnavailableError, match="ffmpeg"):
+    with pytest.raises(audio.MediaUnavailableError, match="ffmpeg"):
         x_space._download(f"https://x.com/i/spaces/{SPACE_ID}", str(tmp_path))

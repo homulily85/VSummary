@@ -3,7 +3,7 @@ from unittest.mock import MagicMock
 import pytest
 import yt_dlp
 
-from vsummary.util import generic_media
+from vsummary.util import audio, generic_media
 from vsummary.util.video import VideoRef
 
 
@@ -12,7 +12,7 @@ def _downloader(monkeypatch, info):
     downloader = MagicMock()
     downloader.__enter__.return_value = downloader
     downloader.extract_info.return_value = info
-    monkeypatch.setattr(generic_media.yt_dlp, "YoutubeDL", lambda _: downloader)
+    monkeypatch.setattr("yt_dlp.YoutubeDL", lambda _: downloader)
     return downloader
 
 
@@ -38,7 +38,7 @@ def test_all_audio_backends_use_fixed_format_bitrate_and_size(
     from importlib import import_module
 
     module = import_module(f"vsummary.util.{source}")
-    monkeypatch.setattr(module.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/ffmpeg")
     if source == "generic_media":
         monkeypatch.setattr(module, "_ensure_public_host", lambda _: None)
     downloader = MagicMock()
@@ -51,7 +51,7 @@ def test_all_audio_backends_use_fixed_format_bitrate_and_size(
     }
     options = []
     monkeypatch.setattr(
-        module.yt_dlp, "YoutubeDL", lambda value: options.append(value) or downloader
+        "yt_dlp.YoutubeDL", lambda value: options.append(value) or downloader
     )
     output = tmp_path / "audio.m4a"
     with output.open("wb") as stream:
@@ -76,7 +76,7 @@ def test_all_audio_backends_use_fixed_format_bitrate_and_size(
 )
 def test_inspect_rejects_collections_and_live_media(monkeypatch, info):
     _downloader(monkeypatch, info)
-    with pytest.raises(generic_media.GenericMediaUnavailableError):
+    with pytest.raises(audio.MediaUnavailableError):
         generic_media.inspect_media("https://example.com/media")
 
 
@@ -84,12 +84,12 @@ def test_inspect_wraps_unexpected_extractor_failure(monkeypatch):
     downloader = _downloader(monkeypatch, {"id": "one"})
     downloader.extract_info.side_effect = ValueError("extractor changed")
 
-    with pytest.raises(generic_media.GenericMediaError, match="inspect"):
+    with pytest.raises(audio.MediaError, match="inspect"):
         generic_media.inspect_media("https://example.com/media")
 
 
 def test_download_converts_one_media_and_checks_result(monkeypatch, tmp_path):
-    monkeypatch.setattr(generic_media.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/ffmpeg")
     downloader = _downloader(monkeypatch, {"id": "123", "title": "Talk"})
     output = tmp_path / "audio.m4a"
     output.write_bytes(b"audio")
@@ -99,12 +99,12 @@ def test_download_converts_one_media_and_checks_result(monkeypatch, tmp_path):
     downloader.download.assert_not_called()
 
 
-def test_download_classifies_transient_failure(monkeypatch, tmp_path):
-    monkeypatch.setattr(generic_media.shutil, "which", lambda _: "/usr/bin/ffmpeg")
+def test_download_failure_is_not_retryable(monkeypatch, tmp_path):
+    monkeypatch.setattr("shutil.which", lambda _: "/usr/bin/ffmpeg")
     downloader = _downloader(monkeypatch, {"id": "123"})
     downloader.process_info.side_effect = yt_dlp.utils.DownloadError("HTTP 503")
 
-    with pytest.raises(generic_media.GenericMediaError):
+    with pytest.raises(audio.MediaUnavailableError):
         generic_media._download("https://vimeo.com/123", str(tmp_path))
 
 
@@ -115,7 +115,7 @@ def test_dns_resolving_to_private_network_is_rejected(monkeypatch):
         lambda *_args, **_kwargs: [(None, None, None, None, ("10.0.0.2", 443))],
     )
 
-    with pytest.raises(generic_media.GenericMediaUnavailableError, match="Private"):
+    with pytest.raises(audio.MediaUnavailableError, match="Private"):
         generic_media._ensure_public_host("https://media.example.org/item")
 
 

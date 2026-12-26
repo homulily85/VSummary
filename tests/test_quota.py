@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from notebooklm import NotebookLMError
 from notebooklm.types import (
@@ -22,6 +23,10 @@ async def invoke_quota(get_usage):
     holodex = SimpleNamespace(aclose=AsyncMock())
     response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
     followup = SimpleNamespace(send=AsyncMock())
+    calls = Mock()
+    calls.attach_mock(response.defer, "defer")
+    calls.attach_mock(get_usage, "get_usage")
+    calls.attach_mock(followup.send, "send")
 
     async with Bot(notebook_client=notebook_client, holodex=holodex) as bot:
         await bot.load_extension("vsummary.cogs.misc.quota")
@@ -34,10 +39,12 @@ async def invoke_quota(get_usage):
         )
 
     get_usage.assert_awaited_once_with()
-    response.defer.assert_not_awaited()
-    followup.send.assert_not_awaited()
-    response.send_message.assert_awaited_once()
-    reply = response.send_message.await_args
+    # Discord must be answered before the lookup, which can take longer than it waits.
+    assert [call[0] for call in calls.mock_calls] == ["defer", "get_usage", "send"]
+    response.defer.assert_awaited_once_with(thinking=True, ephemeral=True)
+    response.send_message.assert_not_awaited()
+    followup.send.assert_awaited_once()
+    reply = followup.send.await_args
     assert reply.kwargs == {"ephemeral": True}
     return reply.args[0]
 
@@ -79,12 +86,22 @@ async def test_quota_handles_unavailable_snapshots(status, message):
     assert await invoke_quota(AsyncMock(return_value=UsageSummary(status))) == message
 
 
-async def test_quota_handles_sdk_errors_without_exposing_details(caplog):
-    error = NotebookLMError("private error details")
+@pytest.mark.parametrize(
+    "error",
+    [
+        NotebookLMError("private error details"),
+        httpx.HTTPStatusError(
+            "private error details",
+            request=httpx.Request("POST", "https://notebook.google.com"),
+            response=httpx.Response(401),
+        ),
+    ],
+)
+async def test_quota_handles_sdk_errors_without_exposing_details(caplog, error):
     result = await invoke_quota(AsyncMock(side_effect=error))
 
     assert result == "NotebookLM quota is temporarily unavailable. Please try again."
-    assert "NotebookLMError" in caplog.text
+    assert type(error).__name__ in caplog.text
     assert "private error details" not in caplog.text
 
 

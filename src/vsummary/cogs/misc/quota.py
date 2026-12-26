@@ -6,10 +6,11 @@ import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
-from notebooklm import NotebookLMError
 from notebooklm.types import UsageWindowKind
 
 from vsummary.bot import Bot
+from vsummary.services.notebook_quota import NOTEBOOK_ERRORS
+from vsummary.util.discord import send_limited
 
 logger = logging.getLogger(__name__)
 QUOTA_UNAVAILABLE = "NotebookLM quota is temporarily unavailable. Please try again."
@@ -29,14 +30,19 @@ class Quota(commands.Cog):
         name="quota", description="Show the bot's current NotebookLM quota."
     )
     async def quota(self, interaction: discord.Interaction):
-        """Read quota and send a private response within Discord's reply window."""
+        """Acknowledge the command, then read quota and report it privately."""
+        await interaction.response.defer(thinking=True, ephemeral=True)
         try:
-            # Leave time for the initial Discord response without deferring.
             async with asyncio.timeout(60):
                 usage = await self.bot.notebook_client.settings.get_usage()
-        except (NotebookLMError, TimeoutError) as exc:
+        except (*NOTEBOOK_ERRORS, TimeoutError) as exc:
             logger.warning("Could not read NotebookLM quota (%s).", type(exc).__name__)
-            await interaction.response.send_message(QUOTA_UNAVAILABLE, ephemeral=True)
+            await send_limited(
+                self.bot,
+                interaction.followup.send,
+                QUOTA_UNAVAILABLE,
+                ephemeral=True,
+            )
             return
 
         if not usage.enabled:
@@ -56,7 +62,7 @@ class Quota(commands.Cog):
                 )
             message = "\n".join(lines)
 
-        await interaction.response.send_message(message, ephemeral=True)
+        await send_limited(self.bot, interaction.followup.send, message, ephemeral=True)
 
 
 async def setup(bot: Bot):

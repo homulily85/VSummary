@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import discord
 import pytest
+from bson import ObjectId
+from pymongo.errors import AutoReconnect
 
 from vsummary.model.channel import JobStatus, SummaryJob
 from vsummary.services import summary_jobs
@@ -36,17 +38,29 @@ async def test_claim_queries_recover_missing_leases_and_isolate_job_types(
 ):
     collection = SimpleNamespace(find_one_and_update=AsyncMock(return_value=None))
     monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda: collection)
-    assert await service.claim_due_jobs() == []
+    assert await service.claim_next_job() is None
     calls = collection.find_one_and_update.call_args_list
-    assert len(calls) == 4
+    # Saved results are posted before new work is generated.
+    assert [
+        (
+            [option["status"] for option in call.args[0]["$or"]],
+            call.args[1]["$set"]["status"],
+        )
+        for call in calls
+    ] == [
+        (["ready_to_deliver", "delivering"], "delivering"),
+        (["queued", "generating"], "generating"),
+    ]
     for call in calls:
         assert call.args[0]["job_type"] == service.job_type
+        assert call.kwargs["sort"][0] == ("next_attempt_at", 1)
         claim = call.args[1]["$set"]
         assert claim["claimed_by"] == "worker"
         assert claim["lease_expires_at"] - claim["claimed_at"] == timedelta(seconds=900)
-    for call in calls[2:]:
-        assert {"lease_expires_at": None} in call.args[0]["$or"]
-        assert {"lease_expires_at": {"$exists": False}} in call.args[0]["$or"]
+        waiting, active = call.args[0]["$or"]
+        assert waiting["next_attempt_at"] == {"$lte": claim["claimed_at"]}
+        assert {"lease_expires_at": None} in active["$or"]
+        assert {"lease_expires_at": {"$exists": False}} in active["$or"]
 
 
 @pytest.mark.asyncio
@@ -217,3 +231,52 @@ async def test_quota_deferral_saves_only_while_job_is_owned(
     assert update["$set"]["retry_count"] == 99
     assert update["$set"]["status"] == JobStatus.QUEUED
     assert update["$set"]["claimed_by"] is None
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_unreadable_jobs(monkeypatch, caplog):
+    service = SummaryJobService(
+        "manual", "worker", RuntimeConfig(), logging.getLogger()
+    )
+    now = datetime.now(UTC)
+    readable = {
+        "_id": ObjectId(),
+        "job_type": "manual",
+        "video_id": "video",
+        "operation": "topics",
+        "requester_id": 1,
+        "discord_channel_id": 2,
+        "next_attempt_at": now,
+        "status": "generating",
+    }
+    unreadable = {"_id": ObjectId(), "job_type": "manual", "title": ["private title"]}
+    collection = SimpleNamespace(
+        find_one_and_update=AsyncMock(side_effect=[unreadable, readable])
+    )
+    monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda *_: collection)
+
+    claimed = await service.claim_next_job()
+
+    assert claimed.id == readable["_id"]
+    assert f"Skipping unreadable summary job {unreadable['_id']}" in caplog.text
+    assert "private title" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline", ["error", "hang"])
+async def test_shutdown_continues_when_claims_cannot_be_released(
+    service, monkeypatch, caplog, offline
+):
+    async def update_many(*_):
+        if offline == "error":
+            raise AutoReconnect("offline")
+        await asyncio.Event().wait()
+
+    collection = SimpleNamespace(update_many=update_many)
+    monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda *_: collection)
+    monkeypatch.setattr(summary_jobs, "_RELEASE_TIMEOUT_SECONDS", 0.01)
+
+    async with asyncio.timeout(1):
+        await service.release_claims()
+
+    assert "Could not release running summary jobs" in caplog.text

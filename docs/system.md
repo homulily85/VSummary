@@ -26,8 +26,8 @@ Discord command or Holodex poll
 `main.py` manages application startup and shutdown. It loads validated settings,
 configures logging, opens MongoDB, registers Beanie documents, opens the
 authenticated NotebookLM client, and starts `Bot`. `Bot` loads
-the ping, manual-summary, slash-command, and auto-summary cogs. It also holds shared services that cogs
-use: the NotebookLM client, settings, per-video coordinator, and Discord send
+the version, quota, manual-summary, slash-command, and auto-summary cogs. It also
+holds shared services that cogs use: the NotebookLM client, settings, per-video coordinator, and Discord send
 rate limiter.
 
 Each bot serves one server, set by `discord.guild_id`. `Bot.setup_hook` registers the
@@ -48,7 +48,7 @@ so the worker can download audio after a restart. The
 command writes a manual `SummaryJob` and returns immediately so Discord does not
 time out while NotebookLM is working.
 
-The manual worker runs every ten seconds. It atomically claims due jobs,
+The manual worker runs every ten seconds. It atomically claims one due job at a time,
 generates topic output or details, persists Discord-sized delivery chunks, and
 then sends the chunks to the original request channel. A failed send keeps the
 generated chunks and the confirmed chunk index, so the next delivery attempt
@@ -63,14 +63,25 @@ an auto `SummaryJob` for each eligible stream. Generation is delayed until at le
 `autosummary.transcript_delay_seconds` after the stream ends (two hours by
 default) to give a transcript time to become available.
 
-The poller claims automatic jobs atomically, renews their lease while working,
+The first poll of a channel reads every stream since it was added. Later polls start
+seven days before the last successful one. The extra week finds streams that were still
+live or that Holodex listed late. A stream listed more than seven days late is missed.
+
+If Holodex fails for a channel, the poller skips that channel for 30 minutes, then 1,
+2, 4, and at most 8 hours until a poll succeeds. Other channels are not delayed, and
+the next successful poll finds every stream missed in between. A restart clears the
+delays.
+
+The worker claims automatic jobs atomically, one at a time, renews the lease while working,
 refreshes each video's Holodex topic before generation, and cancels the job
 without posting when the topic is ignored under the policy effective at the
 video's publication time. If the lookup fails or Holodex has no topic, the bot
 tries once more and then proceeds with generation if the topic is still unknown.
 Other jobs generate and persist topics, then deliver the saved chunks to
-`discord.auto_summary_channel_id`. An expired lease can be reclaimed by another worker
-after a restart or interrupted process.
+`discord.auto_summary_channel_id`.
+
+A normal shutdown releases the job each worker is running, so the next start continues
+it at once. After a crash, the job waits for its 15-minute lease to expire.
 
 ### Topic extraction and details
 
@@ -122,7 +133,7 @@ automatically truncated, and coverage and length compliance depend on NotebookLM
 
 | Collection/model | Purpose | Important invariants |
 | --- | --- | --- |
-| `FollowedChannel` | Channels followed for automatic summaries. | One record per `channel_id`; `added_at` is UTC. |
+| `FollowedChannel` | Channels followed for automatic summaries. | One record per `channel_id`; `added_at` and `last_polled_at` are UTC. |
 | `AutoSummaryTopicPolicy` | Effective-dated global topic decisions. | The latest decision before a video's publication controls whether it is queued. |
 | `SummaryJob` | Automatic and user-requested generation/delivery jobs, distinguished by required `job_type` (`auto` / `manual`). | Auto-only unique `(channel_id, video_id)`; manual delivery uses `discord_channel_id`. Retry, lease, payload and chunk checkpoints share one schema. |
 | `VideoSummary` | Cached NotebookLM topics and details. | Unique `(source, video_id, output_language)` cache key; untagged legacy records are preserved. |
@@ -151,6 +162,20 @@ automatic request for the same video from building duplicate temporary
 notebooks in one bot process. MongoDB job claims and leases provide durability
 across processes and restarts.
 
+Each worker finishes one job before claiming the next, so waiting jobs stay `queued`
+and can still be cancelled. Saved results are posted first; then the job that has been
+due longest runs next. The manual worker skips requests for a video that is in use, for
+example by an automatic summary, and checks them again every ten seconds. The automatic
+worker waits for a busy video instead, because its next poll can be 30 minutes away.
+
+Each automatic poll starts the automatic worker after checking Holodex, unless the worker
+is still running. A slow summary therefore does not delay later Holodex checks, and a
+running worker also picks up the jobs they queue.
+
+A failed poll, for example while MongoDB is unavailable, is logged and tried again at
+the next one: 10 seconds later for manual jobs and 30 minutes later for automatic
+jobs. A saved job that cannot be read is logged and skipped, so other jobs still run.
+
 Transient source and Discord delivery failures use exponential delays of 1, 2,
 4, 8, and so on hours by default. The `retries` configuration section controls
 source/delivery limits, initial delay, and multiplier. A malformed NotebookLM topic response
@@ -158,6 +183,16 @@ source/delivery limits, initial delay, and multiplier. A malformed NotebookLM to
 retries (one by default) while the job remains
 claimed; only a subsequent failure enters the durable retry queue and consumes
 one source retry. Permanent source failures bypass the source retry queue.
+
+If NotebookLM rejects the login, generation pauses without using retries. The bot logs
+one error, checks the login again when a job is due at least five minutes later, and
+resumes by itself. It loads a replaced login from disk, so it does not need a restart.
+Saved results are still posted during the pause. Manual jobs resume within about five
+minutes and automatic jobs at the next poll after that.
+
+Failed Twitch and X Space audio downloads are retried. Failed downloads from other
+sites are permanent, so the user hears at once. Media that can never work, such as a
+live stream or a file over the upload limit, is permanent for every source.
 
 With `youtube.yt_dlp_fallback_enabled = true` (default `false`), a retryable
 NotebookLM generation failure that exhausts normal YouTube retries queues one
@@ -209,7 +244,7 @@ the relevant command and never rewrites queued jobs.
 - **MongoDB/Beanie** stores subscriptions, jobs, leases, delivery checkpoints,
   and cached topic data.
 - **Holodex** discovers past YouTube streams for followed channels. Its client
-  validates responses and retries transient HTTP and transport errors.
+  validates responses and quickly retries transient HTTP and transport errors.
 - **NotebookLM** creates temporary notebooks, adds a video URL or audio file,
   produces topic JSON, and generates detailed prose. It authenticates with a
   Google session, not an API key.

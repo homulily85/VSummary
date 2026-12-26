@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 from discord_fakes import make_text_channel, reload_job
+from pymongo.errors import AutoReconnect
+from workers import make_manual_worker
 
 import vsummary.cogs.manualsummary.manualsummary as manualsummary_module
 from vsummary.cogs.manualsummary.manualsummary import ManualSummary
@@ -19,11 +21,9 @@ from vsummary.model.channel import (
 from vsummary.model.video import Topic
 from vsummary.services import summary_jobs
 from vsummary.settings import RuntimeConfig
-from vsummary.util.generic_media import GenericMediaUnavailableError
+from vsummary.util.audio import MediaUnavailableError
 from vsummary.util.summarizer import InvalidSummaryResponse, PermanentSummaryError
-from vsummary.util.twitch import TwitchAudioUnavailableError
 from vsummary.util.video import parse_non_space_video_source
-from vsummary.util.video_work import VideoWorkCoordinator
 
 
 @pytest.mark.parametrize("command", [Summarizer.topics, Summarizer.detail])
@@ -62,20 +62,11 @@ def make_manual_fallback_job(
     retry_count=1,
     operation=ManualSummaryOperation.TOPICS,
 ):
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
+    cog = make_manual_worker(
+        settings=SimpleNamespace(
+            source_retry_limit=2, youtube_yt_dlp_fallback_enabled=enabled
+        )
     )
-    cog.settings = SimpleNamespace(
-        source_retry_limit=2, youtube_yt_dlp_fallback_enabled=enabled
-    )
-    cog.worker_id = "worker"
     cog._save = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
         job_type="manual",
@@ -179,12 +170,12 @@ async def test_manual_summary_excludes_ineligible_audio_fallbacks(
         (
             ManualSummaryOperation.DETAIL_ONE,
             "get_topic_details",
-            {"topic_name": "Intro", "detail": "Details"},
+            Topic(name="Intro", detail="Details"),
         ),
         (
             ManualSummaryOperation.DETAIL_ALL,
             "get_topic_details_all",
-            [{"topic_name": "Intro", "detail": "Details"}],
+            [Topic(name="Intro", detail="Details")],
         ),
     ],
 )
@@ -287,17 +278,7 @@ async def test_legacy_topic_delivery_posts_plain_text(monkeypatch, start_at):
             sent.append((content, kwargs))
 
     channel = Channel()
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        get_channel=lambda _: channel,
-    )
-    cog.worker_id = "worker"
+    cog = make_manual_worker(get_channel=lambda _: channel)
     cog._save = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
         job_type="manual",
@@ -512,10 +493,7 @@ async def test_enqueue_stores_video_metadata(monkeypatch):
         async def save(self):
             captured["saved"] = True
 
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.worker_id = "worker"
+    cog = make_manual_worker()
     monkeypatch.setattr(manualsummary_module, "SummaryJob", FakeManualSummaryJob)
     monkeypatch.setattr(
         manualsummary_module,
@@ -554,9 +532,7 @@ async def test_enqueue_checks_generic_media_and_persists_url(monkeypatch):
     inspect = AsyncMock(return_value=SimpleNamespace(title="Talk", channel_name=None))
     monkeypatch.setattr(manualsummary_module, "inspect_generic_media", inspect)
     ref = parse_non_space_video_source("https://vimeo.com/123")
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
+    cog = make_manual_worker()
 
     await cog.enqueue(
         ref=ref,
@@ -573,18 +549,7 @@ async def test_enqueue_checks_generic_media_and_persists_url(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_generic_job_restores_url_for_generation(monkeypatch):
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace()
-    cog.worker_id = "worker"
+    cog = make_manual_worker(settings=SimpleNamespace())
     cog._save = AsyncMock(return_value=True)
     ref = parse_non_space_video_source("https://vimeo.com/123")
     job = SummaryJob.model_construct(
@@ -616,18 +581,9 @@ async def test_generic_terminal_failure_is_delivered_as_failure_notice(monkeypat
             sent.append(content)
 
     channel = Channel()
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        get_channel=lambda _: channel,
+    cog = make_manual_worker(
+        get_channel=lambda _: channel, settings=SimpleNamespace(source_retry_limit=5)
     )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.worker_id = "worker"
     cog._save = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
         job_type="manual",
@@ -645,7 +601,7 @@ async def test_generic_terminal_failure_is_delivered_as_failure_notice(monkeypat
 
     await cog._fail(
         job,
-        GenericMediaUnavailableError("Playlist URLs are unsupported."),
+        MediaUnavailableError("Playlist URLs are unsupported."),
         permanent=True,
     )
     assert job.status is JobStatus.READY_TO_DELIVER
@@ -674,10 +630,7 @@ async def test_manual_generation_renews_owned_lease(monkeypatch):
         "get_pymongo_collection",
         lambda: Collection(),
     )
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.worker_id = "worker"
+    cog = make_manual_worker()
 
     monkeypatch.setattr(summary_jobs, "_JOB_LEASE_DURATION", timedelta(seconds=0.03))
 
@@ -687,18 +640,7 @@ async def test_manual_generation_renews_owned_lease(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_twitch_audio_failure_is_logged_with_video_context(monkeypatch, caplog):
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.worker_id = "worker"
+    cog = make_manual_worker(settings=SimpleNamespace(source_retry_limit=5))
     cog._save = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
         job_type="manual",
@@ -710,7 +652,7 @@ async def test_twitch_audio_failure_is_logged_with_video_context(monkeypatch, ca
         requester_id=456,
         next_attempt_at=datetime.now(UTC),
     )
-    error = TwitchAudioUnavailableError(
+    error = MediaUnavailableError(
         "Twitch audio conversion failed: Postprocessing: Conversion failed!"
     )
     monkeypatch.setattr(
@@ -745,30 +687,19 @@ async def test_twitch_audio_failure_is_logged_with_video_context(monkeypatch, ca
         (
             ManualSummaryOperation.DETAIL_ONE,
             "get_topic_details",
-            {"topic_name": "Introduction", "detail": "Details"},
+            Topic(name="Introduction", detail="Details"),
         ),
         (
             ManualSummaryOperation.DETAIL_ALL,
             "get_topic_details_all",
-            [{"topic_name": "Introduction", "detail": "Details"}],
+            [Topic(name="Introduction", detail="Details")],
         ),
     ],
 )
 async def test_manual_summary_retries_invalid_response_immediately(
     monkeypatch, operation, summary_function, summary_result
 ):
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.worker_id = "worker"
+    cog = make_manual_worker(settings=SimpleNamespace(source_retry_limit=5))
     cog._save = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
         job_type="manual",
@@ -804,18 +735,7 @@ async def test_manual_summary_retries_invalid_response_immediately(
 @pytest.mark.asyncio
 async def test_manual_summary_queues_after_two_invalid_responses(monkeypatch):
     error = InvalidSummaryResponse("NotebookLM did not return JSON topic data")
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace(source_retry_limit=5)
-    cog.worker_id = "worker"
+    cog = make_manual_worker(settings=SimpleNamespace(source_retry_limit=5))
     cog._save = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
         job_type="manual",
@@ -899,15 +819,15 @@ async def generate_details(monkeypatch, details, *, index=None, **job_options):
 
 
 TWO_DETAILS = [
-    {"topic_name": "Intro", "detail": "First"},
-    {"topic_name": "Outro", "detail": "Last"},
+    Topic(name="Intro", detail="First"),
+    Topic(name="Outro", detail="Last"),
 ]
 
 
 @pytest.mark.asyncio
 async def test_detail_is_posted_as_a_numbered_card(monkeypatch):
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "*Intro*", "detail": "**Bold** text"}], index=2
+        monkeypatch, [Topic(name="*Intro*", detail="**Bold** text")], index=2
     )
     channel, message, _ = make_text_channel()
     cog.bot.get_channel = lambda _: channel
@@ -931,7 +851,7 @@ async def test_detail_is_posted_as_a_numbered_card(monkeypatch):
 async def test_long_detail_is_split_into_labelled_parts(monkeypatch, letter):
     detail = letter * 5000
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "Intro", "detail": detail}], index=0
+        monkeypatch, [Topic(name="Intro", detail=detail)], index=0
     )
     channel, _, _ = make_text_channel()
     cog.bot.get_channel = lambda _: channel
@@ -953,7 +873,7 @@ async def test_detail_card_without_metadata_or_a_linkable_url(monkeypatch):
         manualsummary_module, "get_video_metadata", AsyncMock(return_value=None)
     )
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "Intro", "detail": "Text"}], index=0
+        monkeypatch, [Topic(name="Intro", detail="Text")], index=0
     )
     job.title = job.channel_name = None
     job.source = "yt_dlp"
@@ -973,7 +893,7 @@ async def test_detail_card_without_metadata_or_a_linkable_url(monkeypatch):
 @pytest.mark.parametrize("rejected", [False, True])
 async def test_detail_falls_back_to_bounded_text(monkeypatch, rejected):
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "Intro", "detail": "x" * 4000}], index=0
+        monkeypatch, [Topic(name="Intro", detail="x" * 4000)], index=0
     )
     channel, _, _ = make_text_channel(embeds=rejected)
     if rejected:
@@ -1106,3 +1026,58 @@ async def test_lost_lease_after_posting_the_card_stops_delivery(monkeypatch):
     assert not await cog._deliver(job)
 
     message.create_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [AutoReconnect("offline"), ValueError("bad record")])
+async def test_manual_loop_survives_errors(caplog, error):
+    polled_again = asyncio.Event()
+    outcomes = iter([error, None])
+
+    async def claim():
+        outcome = next(outcomes, None)
+        if outcome is not None:
+            raise outcome
+        polled_again.set()
+
+    cog = make_manual_worker(wait_until_ready=AsyncMock())
+    cog._claim_next_job = claim
+    cog.worker_loop.change_interval(seconds=0)
+    cog.worker_loop.start()
+    try:
+        await asyncio.wait_for(polled_again.wait(), 1)
+        assert cog.worker_loop.is_running()
+    finally:
+        cog.worker_loop.cancel()
+
+    assert "Could not process manual jobs; trying again at the next poll" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_manual_worker_claims_the_next_job_after_finishing_one():
+    events = []
+    jobs = iter([SimpleNamespace(id="first"), SimpleNamespace(id="second")])
+
+    async def claim():
+        job = next(jobs, None)
+        events.append(f"claim {job.id if job else None}")
+        return job
+
+    async def process(job):
+        events.append(f"process {job.id}")
+        if job.id == "first":
+            raise RuntimeError("one job crashed")
+
+    cog = make_manual_worker()
+    cog._claim_next_job = claim
+    cog._process = process
+
+    await cog.process_due_jobs()
+
+    assert events == [
+        "claim first",
+        "process first",
+        "claim second",
+        "process second",
+        "claim None",
+    ]
