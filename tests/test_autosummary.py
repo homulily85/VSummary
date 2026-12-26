@@ -618,3 +618,88 @@ async def test_autosummary_extension_registers_both_cogs():
     assert [type(cog) for cog in cogs] == [AutosummaryCommands, Autosummary]
     assert cogs[1].poll_loop.is_running()
     cogs[1].cog_unload()
+
+
+async def run_polls(monkeypatch, poller, count, *, first=0):
+    """Poll every 30 minutes, with loop timing that varies by up to a second."""
+    for index in range(first, first + count):
+        now = index * 1800 + (0.9 if index % 2 == 0 else 0.1)
+        monkeypatch.setattr(polling_module, "monotonic", lambda now=now: now)
+        poller.poll_index = index
+        await poller.check_new_videos()
+
+
+def make_failing_poller(errors):
+    """Build a poller that records polls and raises the error set for a channel."""
+    poller = HolodexPoller(make_worker_bot())
+    polls = {}
+
+    async def fetch(channel_id, since, **_):
+        polls.setdefault(channel_id, []).append(poller.poll_index)
+        if channel_id in errors:
+            raise errors[channel_id]
+        return []
+
+    poller.holodex.fetch_channel_videos_since = fetch
+    return poller, polls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [TransientHolodexError, PermanentHolodexError])
+async def test_failing_channel_is_retried_with_exponential_delays_up_to_8_hours(
+    monkeypatch, caplog, error_type
+):
+    FakeFollowedChannel.records = [
+        FakeFollowedChannel("UC1", "Failing"),
+        FakeFollowedChannel("UC2", "Working"),
+    ]
+    poller, polls = make_failing_poller({"UC1": error_type("HTTP 503")})
+
+    await run_polls(monkeypatch, poller, 50)
+
+    # Waits of 0.5, 1, 2, 4, 8, and 8 hours, at two polls per hour.
+    assert polls["UC1"] == [0, 1, 3, 7, 15, 31, 47]
+    assert polls["UC2"] == list(range(50))
+    messages = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert messages[0] == "Failed to poll channel UC1; retrying in 0.5 hours"
+    assert messages[-1] == "Failed to poll channel UC1; retrying in 8 hours"
+    assert len(messages) == 7
+
+
+@pytest.mark.asyncio
+async def test_successful_poll_resets_the_holodex_delay(monkeypatch):
+    FakeFollowedChannel.records = [FakeFollowedChannel("UC1", "Channel")]
+    errors = {"UC1": TransientHolodexError("HTTP 503")}
+    poller, polls = make_failing_poller(errors)
+
+    await run_polls(monkeypatch, poller, 3)
+    error = errors.pop("UC1")
+    await run_polls(monkeypatch, poller, 2, first=3)
+    errors["UC1"] = error
+    await run_polls(monkeypatch, poller, 3, first=5)
+
+    assert polls["UC1"] == [0, 1, 3, 4, 5, 6]
+
+
+@pytest.mark.asyncio
+async def test_following_a_channel_again_resets_the_holodex_delay(monkeypatch):
+    first = FakeFollowedChannel("UC1", "Channel", datetime(2026, 1, 1, tzinfo=UTC))
+    again = FakeFollowedChannel("UC1", "Channel", datetime(2026, 1, 2, tzinfo=UTC))
+    poller, polls = make_failing_poller({"UC1": TransientHolodexError("HTTP 503")})
+
+    FakeFollowedChannel.records = [first]
+    await run_polls(monkeypatch, poller, 2)
+    FakeFollowedChannel.records = [again]
+    await run_polls(monkeypatch, poller, 1, first=2)
+
+    assert polls["UC1"] == [0, 1, 2]
+
+
+@pytest.mark.asyncio
+async def test_other_poll_failures_are_retried_at_the_next_poll(monkeypatch):
+    FakeFollowedChannel.records = [FakeFollowedChannel("UC1", "Channel")]
+    poller, polls = make_failing_poller({"UC1": RuntimeError("MongoDB offline")})
+
+    await run_polls(monkeypatch, poller, 5)
+
+    assert polls["UC1"] == [0, 1, 2, 3, 4]

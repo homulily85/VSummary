@@ -1,7 +1,9 @@
 """Find new streams on followed channels and queue their summary jobs."""
 
 import logging
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from pymongo.errors import DuplicateKeyError
@@ -18,9 +20,7 @@ from vsummary.settings import (
 from vsummary.util.auto_summary_topics import (
     policy_ignores_video,
 )
-from vsummary.util.holodex import (
-    HolodexVideo,
-)
+from vsummary.util.holodex import HolodexError, HolodexVideo
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
@@ -28,6 +28,30 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 HOLODEX_PAGE_SIZE = 50
+POLL_INTERVAL = timedelta(minutes=30)
+_MAX_RETRY_DELAY = timedelta(hours=8)
+# Let a poll that starts slightly early still count as on time.
+_POLL_TOLERANCE_SECONDS = 60
+
+
+@dataclass
+class _ChannelBackoff:
+    """Track consecutive Holodex failures for one subscription.
+
+    Attributes:
+        failures: Failed polls since the last success.
+        retry_at: Monotonic time before which the channel is skipped.
+    """
+
+    failures: int = 0
+    retry_at: float = 0.0
+
+    def record_failure(self, poll_started: float) -> timedelta:
+        """Double the delay after each failure, up to the limit, and return it."""
+        delay = min(POLL_INTERVAL * 2 ** min(self.failures, 10), _MAX_RETRY_DELAY)
+        self.failures += 1
+        self.retry_at = poll_started + delay.total_seconds()
+        return delay
 
 
 class HolodexPoller:
@@ -37,6 +61,7 @@ class HolodexPoller:
         """Bind the poller to the bot's Holodex client and settings."""
         self.settings = bot.settings
         self.holodex = bot.holodex
+        self._backoffs: dict[tuple[str, datetime], _ChannelBackoff] = {}
 
     @property
     def config(self) -> RuntimeConfig:
@@ -47,18 +72,29 @@ class HolodexPoller:
         """Poll followed channels and queue eligible streams.
 
         Log individual channel failures and continue with the remaining subscriptions.
+        After a Holodex failure, skip that channel for 30 minutes, then 1, 2, 4, and at
+        most 8 hours until a poll succeeds. Later polls still find every missed stream.
 
         Raises:
             pymongo.errors.PyMongoError: If the followed channel list cannot be loaded.
         """
+        poll_started = monotonic()
         channels = await FollowedChannel.find().to_list()
+        # Following a channel again changes its time, which starts a new backoff.
+        followed = {(channel.channel_id, channel.added_at) for channel in channels}
+        self._backoffs = {k: v for k, v in self._backoffs.items() if k in followed}
         for channel in channels:
+            key = (channel.channel_id, channel.added_at)
+            backoff = self._backoffs.get(key)
+            if backoff and poll_started + _POLL_TOLERANCE_SECONDS < backoff.retry_at:
+                continue
             try:
                 videos = await self.holodex.fetch_channel_videos_since(
                     channel.channel_id,
                     channel.added_at,
                     page_size=HOLODEX_PAGE_SIZE,
                 )
+                self._backoffs.pop(key, None)
                 for video in videos:
                     if video.available_at <= channel.added_at:
                         log_event(
@@ -72,6 +108,20 @@ class HolodexPoller:
                         )
                         continue
                     await self._enqueue_new_video(video, channel)
+            except HolodexError:
+                backoff = self._backoffs.setdefault(key, _ChannelBackoff())
+                delay = backoff.record_failure(poll_started)
+                logger.exception(
+                    "Failed to poll channel %s; retrying in %g hours",
+                    channel.channel_id,
+                    delay / timedelta(hours=1),
+                    extra={
+                        "context": {
+                            "channel_id": channel.channel_id,
+                            "failures": backoff.failures,
+                        }
+                    },
+                )
             except Exception:
                 logger.exception(
                     "Failed to poll channel %s",

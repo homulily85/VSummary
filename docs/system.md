@@ -63,6 +63,11 @@ an auto `SummaryJob` for each eligible stream. Generation is delayed until at le
 `autosummary.transcript_delay_seconds` after the stream ends (two hours by
 default) to give a transcript time to become available.
 
+If Holodex fails for a channel, the poller skips that channel for 30 minutes, then 1,
+2, 4, and at most 8 hours until a poll succeeds. Other channels are not delayed, and
+the next successful poll finds every stream missed in between. A restart clears the
+delays.
+
 The poller claims automatic jobs atomically, renews their lease while working,
 refreshes each video's Holodex topic before generation, and cancels the job
 without posting when the topic is ignored under the policy effective at the
@@ -213,7 +218,7 @@ the relevant command and never rewrites queued jobs.
 - **MongoDB/Beanie** stores subscriptions, jobs, leases, delivery checkpoints,
   and cached topic data.
 - **Holodex** discovers past YouTube streams for followed channels. Its client
-  validates responses and retries transient HTTP and transport errors.
+  validates responses and quickly retries transient HTTP and transport errors.
 - **NotebookLM** creates temporary notebooks, adds a video URL or audio file,
   produces topic JSON, and generates detailed prose. It authenticates with a
   Google session, not an API key.

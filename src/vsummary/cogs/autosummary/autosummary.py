@@ -1,19 +1,19 @@
 """Automatic summary polling loop and extension setup."""
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from discord.ext import commands, tasks
 
+from vsummary.cogs.autosummary.commands import AutosummaryCommands
+from vsummary.cogs.autosummary.polling import POLL_INTERVAL, HolodexPoller
+from vsummary.cogs.autosummary.worker import AutoSummaryWorker
 from vsummary.util.auto_summary_topics import (
     ensure_default_auto_summary_topic_policies,
 )
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
-
-from vsummary.cogs.autosummary.commands import AutosummaryCommands
-from vsummary.cogs.autosummary.polling import HolodexPoller
-from vsummary.cogs.autosummary.worker import AutoSummaryWorker
 
 
 class Autosummary(commands.Cog):
@@ -52,7 +52,7 @@ class Autosummary(commands.Cog):
         """
         await ensure_default_auto_summary_topic_policies()
 
-    @tasks.loop(minutes=30)
+    @tasks.loop(minutes=POLL_INTERVAL / timedelta(minutes=1))
     async def poll_loop(self):
         """Scan followed channels and advance due automatic jobs for one poll."""
         await self.poller.check_new_videos()
