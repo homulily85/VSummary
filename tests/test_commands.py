@@ -378,9 +378,7 @@ async def test_topics_command_reports_invalid_video_input():
 @pytest.mark.asyncio
 async def test_topics_command_queues_generic_media_url():
     manual_summary = SimpleNamespace(enqueue=AsyncMock())
-    cog = Summarizer(
-        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
-    )
+    cog = Summarizer(make_worker_bot(get_cog=lambda _: manual_summary))
     interaction = FakeInteraction()
 
     await Summarizer.topics.callback(cog, interaction, "https://vimeo.com/123")
@@ -400,9 +398,7 @@ async def test_detail_reports_generic_media_preflight_failure():
     manual_summary = SimpleNamespace(
         enqueue=AsyncMock(side_effect=MediaError("Could not resolve the media host."))
     )
-    cog = Summarizer(
-        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
-    )
+    cog = Summarizer(make_worker_bot(get_cog=lambda _: manual_summary))
     interaction = FakeInteraction()
 
     await Summarizer.detail.callback(cog, interaction, "https://vimeo.com/123", 1)
@@ -417,9 +413,7 @@ async def test_x_post_without_space_falls_back_to_generic_media(monkeypatch):
     from vsummary.util.x_space import XPostWithoutSpaceError
 
     manual_summary = SimpleNamespace(enqueue=AsyncMock())
-    cog = Summarizer(
-        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
-    )
+    cog = Summarizer(make_worker_bot(get_cog=lambda _: manual_summary))
     interaction = FakeInteraction()
     monkeypatch.setattr(
         summarizer_module,
@@ -811,9 +805,7 @@ async def test_commands_refuse_channels_without_required_permissions(
     command, denied, missing
 ):
     manual_summary = SimpleNamespace(enqueue=AsyncMock())
-    cog = Summarizer(
-        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
-    )
+    cog = Summarizer(make_worker_bot(get_cog=lambda _: manual_summary))
     interaction = FakeInteraction()
     interaction.app_permissions.update(**{denied: False})
 
@@ -834,9 +826,7 @@ async def test_commands_refuse_channels_without_required_permissions(
 @pytest.mark.asyncio
 async def test_single_detail_does_not_need_thread_permissions():
     manual_summary = SimpleNamespace(enqueue=AsyncMock())
-    cog = Summarizer(
-        SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)
-    )
+    cog = Summarizer(make_worker_bot(get_cog=lambda _: manual_summary))
     interaction = FakeInteraction()
     interaction.app_permissions.update(
         create_public_threads=False, send_messages_in_threads=False
@@ -866,3 +856,44 @@ def test_management_commands_default_to_server_managers():
     for command in commands:
         if command.name in managed:
             assert command.default_permissions == discord.Permissions(manage_guild=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False])
+@pytest.mark.parametrize(
+    ("command", "reply"),
+    [
+        (
+            Summarizer.topics,
+            "YouTube video topics are queued and will be posted here.",
+        ),
+        (
+            Summarizer.detail,
+            "YouTube video summary is queued and will be posted here.",
+        ),
+    ],
+)
+async def test_queued_reply_explains_a_wait_for_a_busy_video(command, reply, busy):
+    bot = make_worker_bot()
+    own_job = bot.video_work.for_video(VIDEO_REF)
+
+    async def enqueue(**_):
+        # The worker can start this very job before the reply is sent.
+        if not busy:
+            await own_job.__aenter__()
+
+    bot.get_cog = lambda _: SimpleNamespace(enqueue=enqueue)
+    interaction = FakeInteraction()
+    used_ref = VIDEO_REF if busy else VideoRef(source="twitch", video_id=VIDEO_ID)
+
+    async with bot.video_work.for_video(used_ref):
+        await command.callback(Summarizer(bot), interaction, VIDEO_ID)
+    if not busy:
+        await own_job.__aexit__(None, None, None)
+
+    if busy:
+        reply += (
+            " Another job is using this recording, so yours will start after that one "
+            "finishes."
+        )
+    assert interaction.followup.messages == [(reply, {"ephemeral": True})]
