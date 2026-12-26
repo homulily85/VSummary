@@ -1,28 +1,23 @@
 """Validation, metadata lookup, and M4A extraction for generic public media."""
 
 import asyncio
-import shutil
 import socket
-import tempfile
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import yt_dlp
 
-from vsummary.util.audio import MAX_AUDIO_BYTES, audio_options
+from vsummary.util.audio import (
+    MediaError,
+    MediaUnavailableError,
+    audio_options,
+    extract_audio,
+    temporary_audio,
+)
 from vsummary.util.video import VideoRef, build_video_url, normalize_public_url
 from vsummary.util.video_metadata import VideoMetadata
-
-
-class GenericMediaError(RuntimeError):
-    """Signal a host lookup, extraction, or preparation failure."""
-
-
-class GenericMediaUnavailableError(GenericMediaError):
-    """Signal media that cannot produce a supported, uploadable recording."""
 
 
 def _ensure_public_host(url: str) -> None:
@@ -33,9 +28,7 @@ def _ensure_public_host(url: str) -> None:
 
     Raises:
         UnsupportedVideoSource: If the URL fails local validation.
-        GenericMediaError: If DNS resolution fails.
-        GenericMediaUnavailableError: If no addresses resolve or any address is
-            non-public.
+        MediaUnavailableError: If DNS resolution fails or any address is non-public.
     """
     normalized = normalize_public_url(url)
     parsed = urlsplit(normalized)
@@ -43,13 +36,11 @@ def _ensure_public_host(url: str) -> None:
     try:
         addresses = socket.getaddrinfo(parsed.hostname, port)
     except OSError as exc:
-        raise GenericMediaUnavailableError("Could not resolve the media host.") from exc
+        raise MediaUnavailableError("Could not resolve the media host.") from exc
     if not addresses or any(
         not ip_address(entry[4][0]).is_global for entry in addresses
     ):
-        raise GenericMediaUnavailableError(
-            "Private network media URLs are not supported."
-        )
+        raise MediaUnavailableError("Private network media URLs are not supported.")
 
 
 def _require_one_finished_media(info: object) -> dict:
@@ -62,22 +53,20 @@ def _require_one_finished_media(info: object) -> dict:
         Original metadata dictionary after validation.
 
     Raises:
-        GenericMediaUnavailableError: If metadata lacks an ID, represents multiple
+        MediaUnavailableError: If metadata lacks an ID, represents multiple
             items, or indicates an upcoming, live, or unfinished item.
     """
     if not isinstance(info, dict):
-        raise GenericMediaUnavailableError("The URL does not contain accessible media.")
+        raise MediaUnavailableError("The URL does not contain accessible media.")
     if info.get("_type") in {"playlist", "multi_video"} or "entries" in info:
-        raise GenericMediaUnavailableError(
-            "Provide a URL for one media item, not a playlist."
-        )
+        raise MediaUnavailableError("Provide a URL for one media item, not a playlist.")
     if (
         info.get("live_status") in {"is_live", "is_upcoming", "post_live"}
         or info.get("is_live") is True
     ):
-        raise GenericMediaUnavailableError("Only completed recordings are supported.")
+        raise MediaUnavailableError("Only completed recordings are supported.")
     if not info.get("id"):
-        raise GenericMediaUnavailableError("The URL does not contain accessible media.")
+        raise MediaUnavailableError("The URL does not contain accessible media.")
     return info
 
 
@@ -93,9 +82,9 @@ def inspect_media(url: str) -> VideoMetadata | None:
 
     Raises:
         UnsupportedVideoSource: If the URL fails local validation.
-        GenericMediaUnavailableError: If the host is non-public or the recording is
-            inaccessible or unsupported.
-        GenericMediaError: If DNS resolution or another inspection operation fails.
+        MediaUnavailableError: If the host is unknown or non-public, or the recording
+            is inaccessible or unsupported.
+        MediaError: If another inspection operation fails.
     """
     _ensure_public_host(url)
     try:
@@ -103,12 +92,12 @@ def inspect_media(url: str) -> VideoMetadata | None:
             info = _require_one_finished_media(
                 downloader.extract_info(url, download=False)
             )
-    except GenericMediaUnavailableError:
+    except MediaUnavailableError:
         raise
     except yt_dlp.utils.DownloadError as exc:
-        raise GenericMediaUnavailableError(f"Could not access media: {exc}") from exc
+        raise MediaUnavailableError(f"Could not access media: {exc}") from exc
     except Exception as exc:
-        raise GenericMediaError("Could not inspect this media URL.") from exc
+        raise MediaError("Could not inspect this media URL.") from exc
     title = info.get("title")
     channel = info.get("channel") or info.get("uploader") or info.get("artist")
     if isinstance(title, str) and title.strip():
@@ -132,79 +121,41 @@ async def inspect_generic_media(ref: VideoRef) -> VideoMetadata | None:
 
     Raises:
         UnsupportedVideoSource: If the reference or its URL is unsupported.
-        GenericMediaUnavailableError: If the recording cannot be accessed or used.
-        GenericMediaError: If host resolution or inspection fails.
+        MediaUnavailableError: If the recording cannot be accessed or used.
+        MediaError: If another inspection operation fails.
     """
     return await asyncio.to_thread(inspect_media, build_video_url(ref))
 
 
 def _download(url: str, directory: str) -> Path:
-    """Download a single finished item and transcode its audio to M4A.
+    """Download one finished item as M4A. Failures are permanent.
 
-    Args:
-        url: Public media URL.
-        directory: Directory for the audio file.
-
-    Returns:
-        Path to the single M4A file in the output directory.
-
-    Raises:
-        UnsupportedVideoSource: If the URL fails local validation.
-        GenericMediaUnavailableError: If the host or recording is unsupported, FFmpeg is
-            missing, or the size limit is exceeded.
-        GenericMediaError: If host resolution, download, or conversion fails, or if
-            output is missing or ambiguous.
-        OSError: If the output cannot be inspected on disk.
+    Reject private hosts before yt-dlp makes any request.
     """
     _ensure_public_host(url)
-    if shutil.which("ffmpeg") is None:
-        raise GenericMediaUnavailableError("ffmpeg is required to process media audio.")
-    try:
-        with yt_dlp.YoutubeDL(
-            audio_options(Path(directory) / "audio.%(ext)s")
-        ) as downloader:
-            info = _require_one_finished_media(
-                downloader.extract_info(url, download=False)
-            )
-            downloader.process_info(info)
-    except GenericMediaUnavailableError:
-        raise
-    except (yt_dlp.utils.DownloadError, yt_dlp.utils.PostProcessingError) as exc:
-        raise GenericMediaUnavailableError(
-            f"Media audio download or conversion failed: {exc}"
-        ) from exc
-    paths = list(Path(directory).glob("*.m4a"))
-    if len(paths) != 1:
-        raise GenericMediaUnavailableError(
-            "Media download did not produce one M4A file."
-        )
-    if paths[0].stat().st_size > MAX_AUDIO_BYTES:
-        raise GenericMediaUnavailableError(
-            "Media audio exceeds NotebookLM's upload limit."
-        )
-    return paths[0]
+    return extract_audio(
+        url,
+        directory,
+        label="Media",
+        check_info=_require_one_finished_media,
+        retry_failures=False,
+    )
 
 
-@asynccontextmanager
-async def download_generic_audio(ref: VideoRef) -> AsyncIterator[Path]:
-    """Prepare generic media or YouTube fallback audio in a temporary directory.
+def download_generic_audio(ref: VideoRef) -> AbstractAsyncContextManager[Path]:
+    """Prepare generic media or YouTube fallback audio, deleted when the context exits.
 
     Args:
         ref: Generic or YouTube reference to download.
 
-    Yields:
-        Path to the M4A file, available until the context exits.
+    Returns:
+        Context manager yielding the M4A path. Entering it raises
+            ``MediaUnavailableError`` if the audio cannot be prepared.
 
     Raises:
         ValueError: If the reference is for a different source.
         UnsupportedVideoSource: If the reference lacks a supported URL.
-        GenericMediaUnavailableError: If the media cannot be used, FFmpeg is missing, or
-            the audio exceeds the size limit.
-        GenericMediaError: If resolution or audio preparation fails.
-        OSError: If a temporary-file operation fails.
     """
     if ref.source not in {"yt_dlp", "youtube"}:
         raise ValueError("Generic audio requires a yt-dlp or YouTube reference.")
-    with tempfile.TemporaryDirectory(prefix="vsummary-media-") as directory:
-        path = await asyncio.to_thread(_download, build_video_url(ref), directory)
-        yield path
+    return temporary_audio(_download, build_video_url(ref))

@@ -31,28 +31,22 @@ from vsummary.services.result_cards import (
 from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.services.summary_retry import source_failure
 from vsummary.settings import RuntimeConfig, Settings, runtime_config
+from vsummary.util.audio import MediaUnavailableError
 from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited
-from vsummary.util.generic_media import (
-    GenericMediaError,
-    GenericMediaUnavailableError,
-    inspect_generic_media,
-)
+from vsummary.util.generic_media import inspect_generic_media
 from vsummary.util.summarizer import (
     PermanentSummaryError,
-    TransientSummaryError,
     get_topic_details,
     get_topic_details_all,
     get_topic_list,
     retry_invalid_summary_response,
 )
-from vsummary.util.twitch import TwitchAudioError, TwitchAudioUnavailableError
 from vsummary.util.video import VideoRef
 from vsummary.util.video_metadata import (
     VideoMetadata,
     VideoMetadataError,
     get_video_metadata,
 )
-from vsummary.util.x_space import XSpaceAudioError, XSpaceAudioUnavailableError
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
@@ -168,7 +162,7 @@ class ManualSummary(commands.Cog):
             Persisted manual job with any available display metadata.
 
         Raises:
-            GenericMediaError: If generic media cannot be validated or inspected.
+            MediaError: If generic media cannot be validated or inspected.
             UnsupportedVideoSource: If the reference cannot be turned into a supported
                 URL.
             pydantic.ValidationError: If the proposed job does not pass model
@@ -339,22 +333,7 @@ class ManualSummary(commands.Cog):
             return
         except IndexError:
             job.delivery_chunks = [f"Invalid topic index: {(job.topic_index or 0) + 1}"]
-        except (
-            TwitchAudioUnavailableError,
-            XSpaceAudioUnavailableError,
-            GenericMediaUnavailableError,
-        ) as exc:
-            await self._fail(job, exc, permanent=True)
-            return
-        except (
-            TwitchAudioError,
-            XSpaceAudioError,
-            GenericMediaError,
-            TransientSummaryError,
-        ) as exc:
-            await self._fail(job, exc, allow_youtube_fallback=True)
-            return
-        except PermanentSummaryError as exc:
+        except (MediaUnavailableError, PermanentSummaryError) as exc:
             await self._fail(job, exc, permanent=True)
             return
         except Exception as exc:  # noqa: BLE001 - source backends vary

@@ -394,12 +394,10 @@ async def test_topics_command_queues_generic_media_url():
 
 @pytest.mark.asyncio
 async def test_detail_reports_generic_media_preflight_failure():
-    from vsummary.util.generic_media import GenericMediaError
+    from vsummary.util.audio import MediaError
 
     manual_summary = SimpleNamespace(
-        enqueue=AsyncMock(
-            side_effect=GenericMediaError("Could not resolve the media host.")
-        )
+        enqueue=AsyncMock(side_effect=MediaError("Could not resolve the media host."))
     )
     cog = Summarizer(
         SimpleNamespace(message_rate_limiter=None, get_cog=lambda _: manual_summary)

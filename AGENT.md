@@ -107,7 +107,7 @@ src/vsummary/
 │   ├── summary_jobs.py   # job leases, ownership, and resumable delivery
 │   └── summary_retry.py  # retry state after generation or delivery failures
 └── util/
-    ├── audio.py           # shared yt-dlp options and upload size limit
+    ├── audio.py           # shared audio download, conversion, and media errors
     ├── auto_summary_topics.py # effective-dated ignored-topic policies
     ├── discord.py         # message chunking and the shared send rate limiter
     ├── generic_media.py   # generic public media checks and audio

@@ -13,8 +13,8 @@ from vsummary.model.channel import (
     ManualSummaryOperation,
     SummaryJob,
 )
+from vsummary.util.audio import MediaError
 from vsummary.util.discord import send_limited, split_message
-from vsummary.util.generic_media import GenericMediaError
 from vsummary.util.permissions import missing_permissions
 from vsummary.util.video import (
     VIDEO_SOURCE_LABELS,
@@ -207,7 +207,7 @@ class Summarizer(commands.Cog):
         except (
             UnsupportedVideoSource,
             XSpaceResolutionError,
-            GenericMediaError,
+            MediaError,
         ) as exc:
             await send_limited(
                 self.bot, interaction.followup.send, str(exc), ephemeral=True
@@ -272,7 +272,7 @@ class Summarizer(commands.Cog):
         except (
             UnsupportedVideoSource,
             XSpaceResolutionError,
-            GenericMediaError,
+            MediaError,
         ) as exc:
             await send_limited(
                 self.bot, interaction.followup.send, str(exc), ephemeral=True

@@ -20,9 +20,8 @@ from vsummary.model.channel import (
 from vsummary.model.video import Topic
 from vsummary.services import summary_jobs
 from vsummary.settings import RuntimeConfig
-from vsummary.util.generic_media import GenericMediaUnavailableError
+from vsummary.util.audio import MediaUnavailableError
 from vsummary.util.summarizer import InvalidSummaryResponse, PermanentSummaryError
-from vsummary.util.twitch import TwitchAudioUnavailableError
 from vsummary.util.video import parse_non_space_video_source
 
 
@@ -601,7 +600,7 @@ async def test_generic_terminal_failure_is_delivered_as_failure_notice(monkeypat
 
     await cog._fail(
         job,
-        GenericMediaUnavailableError("Playlist URLs are unsupported."),
+        MediaUnavailableError("Playlist URLs are unsupported."),
         permanent=True,
     )
     assert job.status is JobStatus.READY_TO_DELIVER
@@ -652,7 +651,7 @@ async def test_twitch_audio_failure_is_logged_with_video_context(monkeypatch, ca
         requester_id=456,
         next_attempt_at=datetime.now(UTC),
     )
-    error = TwitchAudioUnavailableError(
+    error = MediaUnavailableError(
         "Twitch audio conversion failed: Postprocessing: Conversion failed!"
     )
     monkeypatch.setattr(

@@ -3,10 +3,7 @@
 import asyncio
 import logging
 import re
-import shutil
-import tempfile
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -14,8 +11,8 @@ from urllib.parse import urlparse
 
 import yt_dlp
 
-from vsummary.util.audio import MAX_AUDIO_BYTES, audio_options
-from vsummary.util.video import VideoRef
+from vsummary.util.audio import MediaUnavailableError, extract_audio, temporary_audio
+from vsummary.util.video import VideoRef, build_video_url
 
 logger = logging.getLogger(__name__)
 _X_HOSTS = {
@@ -37,14 +34,6 @@ class XSpaceResolutionError(ValueError):
 
 class XPostWithoutSpaceError(XSpaceResolutionError):
     """Signal a status post without an associated Space."""
-
-
-class XSpaceAudioError(RuntimeError):
-    """Signal a failure while preparing an archived Space for upload."""
-
-
-class XSpaceAudioUnavailableError(XSpaceAudioError):
-    """Signal an inaccessible replay or an unsupported conversion or size."""
 
 
 class XSpaceInputKind(str, Enum):
@@ -262,76 +251,47 @@ def _resolution_error_from_exception(
     return XSpaceResolutionError("This X Space is unavailable or cannot be accessed.")
 
 
-def _download(url: str, directory: str) -> Path:
-    """Revalidate an archived Space and convert its replay to M4A.
-
-    Args:
-        url: Canonical archived Space URL.
-        directory: Directory for the converted file.
-
-    Returns:
-        Path to the single validated M4A file.
+def _require_archived_space(info: object) -> dict:
+    """Return metadata that still describes an archived Space.
 
     Raises:
-        XSpaceAudioUnavailableError: If FFmpeg is missing, the archive cannot be
-            validated or converted, or the size limit is exceeded.
-        XSpaceAudioError: If the expected single M4A output is missing or ambiguous.
-        OSError: If the output cannot be inspected on disk.
+        MediaUnavailableError: If the Space is missing, live, or no longer archived.
     """
-    if shutil.which("ffmpeg") is None:
-        raise XSpaceAudioUnavailableError("ffmpeg is required to process X Space audio")
-    options = audio_options(Path(directory) / "%(id)s.%(ext)s")
     try:
-        with yt_dlp.YoutubeDL(options) as downloader:
-            info = downloader.extract_info(url, download=False)
-            if not isinstance(info, dict):
-                raise XSpaceResolutionError(
-                    "This X Space is unavailable or cannot be accessed."
-                )
-            ref = _ref_from_info(info, XSpaceInputKind.SPACE)
-            logger.info("Downloading archived X Space audio for %s.", ref.video_id)
-            downloader.download([url])
+        if not isinstance(info, dict):
+            raise XSpaceResolutionError(
+                "This X Space is unavailable or cannot be accessed."
+            )
+        _ref_from_info(info, XSpaceInputKind.SPACE)
     except XSpaceResolutionError as exc:
-        raise XSpaceAudioUnavailableError(str(exc)) from exc
-    except (yt_dlp.utils.DownloadError, yt_dlp.utils.PostProcessingError) as exc:
-        raise XSpaceAudioError(
-            f"X Space audio download or conversion failed: {exc}"
-        ) from exc
-
-    paths = list(Path(directory).glob("*.m4a"))
-    if len(paths) != 1:
-        raise XSpaceAudioError("X Space audio download did not produce an M4A file")
-    if paths[0].stat().st_size > MAX_AUDIO_BYTES:
-        raise XSpaceAudioUnavailableError(
-            "X Space audio exceeds NotebookLM's upload limit"
-        )
-    logger.info("Prepared X Space audio for %s.", paths[0].stem)
-    return paths[0]
+        raise MediaUnavailableError(str(exc)) from exc
+    return info
 
 
-@asynccontextmanager
-async def download_x_space_audio(ref: VideoRef) -> AsyncIterator[Path]:
-    """Prepare replay audio for an archived Space in a temporary directory.
+def _download(url: str, directory: str) -> Path:
+    """Download an archived Space as M4A. Failed downloads may be retried."""
+    return extract_audio(
+        url,
+        directory,
+        label="X Space",
+        check_info=_require_archived_space,
+        retry_failures=True,
+    )
+
+
+def download_x_space_audio(ref: VideoRef) -> AbstractAsyncContextManager[Path]:
+    """Prepare archived Space audio that is deleted when the context exits.
 
     Args:
         ref: Normalized X Space reference.
 
-    Yields:
-        Path to the M4A file, available until the context exits.
+    Returns:
+        Context manager yielding the M4A path. Entering it raises ``MediaError`` if the
+            audio cannot be prepared.
 
     Raises:
         ValueError: If the reference is for another source.
-        XSpaceAudioUnavailableError: If the replay cannot be accessed or converted, or
-            exceeds the size limit.
-        XSpaceAudioError: If the downloader does not produce one M4A file.
-        OSError: If a temporary-file operation fails.
     """
     if ref.source != "x_space":
         raise ValueError("X Space audio can only be downloaded for X Space references")
-    with tempfile.TemporaryDirectory(prefix="vsummary-x-space-") as directory:
-        path = await asyncio.to_thread(
-            _download,
-            f"https://x.com/i/spaces/{ref.video_id}",
-            directory,
-        )
-        yield path
+    return temporary_audio(_download, build_video_url(ref))
