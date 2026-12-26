@@ -1,5 +1,6 @@
 """Channel and topic commands, Holodex polling, and automatic jobs."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,10 +13,14 @@ from summary_fakes import (
     FakeSummaryJob,
     make_autosummary,
 )
-from workers import make_auto_worker, make_worker_bot
+from workers import make_worker_bot
 
-import vsummary.cogs.autosummary.autosummary as autosummary_module
+import vsummary.cogs.autosummary.commands as commands_module
+import vsummary.cogs.autosummary.polling as polling_module
 from vsummary.cogs.autosummary.autosummary import Autosummary
+from vsummary.cogs.autosummary.autosummary import setup as autosummary_setup
+from vsummary.cogs.autosummary.commands import AutosummaryCommands
+from vsummary.cogs.autosummary.polling import HolodexPoller
 from vsummary.model.channel import (
     JobStatus,
 )
@@ -40,12 +45,12 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
     error_type,
 ):
     channel = HolodexChannel(id="UC123", name="Test Channel")
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     interaction = FakeInteraction()
     cog.holodex.fetch_channel = AsyncMock(return_value=channel)
     FakeFollowedChannel.find_one_result = None
 
-    await Autosummary.addchannel.callback(cog, interaction, "UC123")
+    await AutosummaryCommands.addchannel.callback(cog, interaction, "UC123")
     assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
 
     assert interaction.followup.messages == [
@@ -61,7 +66,7 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
     duplicate_interaction = FakeInteraction()
     FakeFollowedChannel.find_one_result = FakeFollowedChannel("UC123", "Test Channel")
 
-    await Autosummary.addchannel.callback(cog, duplicate_interaction, "UC123")
+    await AutosummaryCommands.addchannel.callback(cog, duplicate_interaction, "UC123")
     assert duplicate_interaction.response.deferred == [
         {"thinking": True, "ephemeral": True}
     ]
@@ -76,7 +81,7 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
     not_found_interaction = FakeInteraction()
     cog.holodex.fetch_channel = AsyncMock(side_effect=ChannelNotFoundError())
 
-    await Autosummary.addchannel.callback(cog, not_found_interaction, "missing")
+    await AutosummaryCommands.addchannel.callback(cog, not_found_interaction, "missing")
     assert not_found_interaction.response.deferred == [
         {"thinking": True, "ephemeral": True}
     ]
@@ -88,7 +93,7 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
     error_interaction = FakeInteraction()
     cog.holodex.fetch_channel = AsyncMock(side_effect=error_type("lookup failed"))
 
-    await Autosummary.addchannel.callback(cog, error_interaction, "broken")
+    await AutosummaryCommands.addchannel.callback(cog, error_interaction, "broken")
     assert error_interaction.response.deferred == [
         {"thinking": True, "ephemeral": True}
     ]
@@ -106,12 +111,12 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
 
 @pytest.mark.asyncio
 async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_missing():
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     followed = FakeFollowedChannel("UC123", "Test Channel")
     FakeFollowedChannel.find_one_result = followed
     interaction = FakeInteraction()
 
-    await Autosummary.removechannel.callback(cog, interaction, "UC123")
+    await AutosummaryCommands.removechannel.callback(cog, interaction, "UC123")
     assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
 
     assert followed.deleted is True
@@ -129,7 +134,9 @@ async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_mis
     missing_interaction = FakeInteraction()
     FakeFollowedChannel.find_one_result = None
 
-    await Autosummary.removechannel.callback(cog, missing_interaction, "missing")
+    await AutosummaryCommands.removechannel.callback(
+        cog, missing_interaction, "missing"
+    )
     assert missing_interaction.response.deferred == [
         {"thinking": True, "ephemeral": True}
     ]
@@ -141,10 +148,10 @@ async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_mis
 
 @pytest.mark.asyncio
 async def test_autosummary_list_channels_handles_empty_and_populated_storage():
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     empty_interaction = FakeInteraction()
 
-    await Autosummary.listchannels.callback(cog, empty_interaction)
+    await AutosummaryCommands.listchannels.callback(cog, empty_interaction)
     assert empty_interaction.response.deferred == [
         {"thinking": True, "ephemeral": True}
     ]
@@ -162,7 +169,7 @@ async def test_autosummary_list_channels_handles_empty_and_populated_storage():
     ]
     populated_interaction = FakeInteraction()
 
-    await Autosummary.listchannels.callback(cog, populated_interaction)
+    await AutosummaryCommands.listchannels.callback(cog, populated_interaction)
     assert populated_interaction.response.deferred == [
         {"thinking": True, "ephemeral": True}
     ]
@@ -177,13 +184,13 @@ async def test_autosummary_list_channels_handles_empty_and_populated_storage():
 
 @pytest.mark.asyncio
 async def test_autosummary_list_channels_splits_messages_at_discord_limit():
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     FakeFollowedChannel.records = [
         FakeFollowedChannel(f"UC{i}", "x" * 100) for i in range(30)
     ]
     interaction = FakeInteraction()
 
-    await Autosummary.listchannels.callback(cog, interaction)
+    await AutosummaryCommands.listchannels.callback(cog, interaction)
     assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
 
     assert len(interaction.followup.messages) > 1
@@ -195,22 +202,23 @@ async def test_autosummary_list_channels_splits_messages_at_discord_limit():
 
 @pytest.mark.asyncio
 async def test_autosummary_poll_and_process_loops_delegate_each_due_item():
-    cog = make_autosummary()
+    poller = HolodexPoller(make_worker_bot())
     channel = FakeFollowedChannel("UC1", "First")
     FakeFollowedChannel.records = [channel]
     videos = [HolodexVideo("video", "Title", None, datetime.now(UTC), "First")]
-    cog.holodex.fetch_channel_videos_since = AsyncMock(return_value=videos)
-    cog._enqueue_new_video = AsyncMock()
+    poller.holodex.fetch_channel_videos_since = AsyncMock(return_value=videos)
+    poller._enqueue_new_video = AsyncMock()
 
-    await cog.check_new_videos()
+    await poller.check_new_videos()
 
-    cog.holodex.fetch_channel_videos_since.assert_awaited_once_with(
+    poller.holodex.fetch_channel_videos_since.assert_awaited_once_with(
         "UC1", channel.added_at, page_size=50
     )
-    cog._enqueue_new_video.assert_awaited_once_with(
+    poller._enqueue_new_video.assert_awaited_once_with(
         videos[0], FakeFollowedChannel.records[0]
     )
 
+    worker = make_autosummary()
     due_item = FakeSummaryJob(
         video_id="due",
         channel_id="UC1",
@@ -220,37 +228,37 @@ async def test_autosummary_poll_and_process_loops_delegate_each_due_item():
         next_attempt_at=datetime.now(UTC),
     )
     FakeSummaryJob.records = [due_item]
-    cog._claim_due_jobs = AsyncMock(return_value=[due_item])
-    cog._process_pending_video = AsyncMock()
-    cog._get_auto_summary_channel = AsyncMock(return_value=object())
+    worker._claim_due_jobs = AsyncMock(return_value=[due_item])
+    worker._process_pending_video = AsyncMock()
+    worker._get_auto_summary_channel = AsyncMock(return_value=object())
 
-    await cog.process_due_videos()
+    await worker.process_due_videos()
 
-    cog._process_pending_video.assert_awaited_once_with(due_item)
+    worker._process_pending_video.assert_awaited_once_with(due_item)
 
 
 @pytest.mark.asyncio
 async def test_autosummary_poll_continues_after_one_channel_fails():
-    cog = make_autosummary()
+    poller = HolodexPoller(make_worker_bot())
     first = FakeFollowedChannel("UC1", "First")
     second = FakeFollowedChannel("UC2", "Second")
     FakeFollowedChannel.records = [first, second]
     video = HolodexVideo("video", "Title", None, datetime.now(UTC), "Second")
-    cog.holodex.fetch_channel_videos_since = AsyncMock(
+    poller.holodex.fetch_channel_videos_since = AsyncMock(
         side_effect=[RuntimeError("Holodex unavailable"), [video]]
     )
-    cog._enqueue_new_video = AsyncMock()
+    poller._enqueue_new_video = AsyncMock()
 
-    await cog.check_new_videos()
+    await poller.check_new_videos()
 
-    assert cog.holodex.fetch_channel_videos_since.await_count == 2
-    cog._enqueue_new_video.assert_awaited_once_with(video, second)
+    assert poller.holodex.fetch_channel_videos_since.await_count == 2
+    poller._enqueue_new_video.assert_awaited_once_with(video, second)
 
 
 @pytest.mark.asyncio
 async def test_poll_loop_waits_for_discord_ready_before_first_run():
     bot = make_worker_bot(wait_until_ready=AsyncMock())
-    cog = make_auto_worker(bot)
+    cog = Autosummary(bot, start_polling=False)
 
     await cog.before_poll_loop()
 
@@ -270,9 +278,10 @@ def test_autosummary_poll_interval_is_fixed():
     )
     cog = Autosummary(bot, start_polling=False)
 
-    assert cog.settings is bot.settings
-    assert cog.holodex is bot.holodex
-    assert cog.summary_service is bot.summary_service
+    for part in (cog.poller, cog.worker):
+        assert part.settings is bot.settings
+        assert part.holodex is bot.holodex
+    assert cog.worker.summary_service is bot.summary_service
 
     assert cog.poll_loop.minutes == 30
 
@@ -292,8 +301,8 @@ async def test_autosummary_leaves_shared_holodex_open_on_unload():
 
 @pytest.mark.asyncio
 async def test_auto_transcript_delay_uses_operational_config():
-    cog = make_autosummary()
-    cog.settings = RuntimeConfig(transcript_delay_seconds=60)
+    poller = HolodexPoller(make_worker_bot())
+    poller.settings = RuntimeConfig(transcript_delay_seconds=60)
     published = datetime.now(UTC)
     channel = FakeFollowedChannel(
         "UC1", "Channel", added_at=published - timedelta(seconds=1)
@@ -306,7 +315,7 @@ async def test_auto_transcript_delay_uses_operational_config():
         channel_name="Channel",
         duration=30,
     )
-    await cog._enqueue_new_video(video, channel)
+    await poller._enqueue_new_video(video, channel)
     assert FakeSummaryJob.records[0].next_attempt_at == published + timedelta(
         seconds=90
     )
@@ -314,7 +323,7 @@ async def test_auto_transcript_delay_uses_operational_config():
 
 @pytest.mark.asyncio
 async def test_autosummary_poll_only_enqueues_videos_released_after_channel_was_added():
-    cog = make_autosummary()
+    poller = HolodexPoller(make_worker_bot())
     added_at = datetime.now(UTC) - timedelta(hours=1)
     channel = FakeFollowedChannel("UC1", "First", added_at=added_at)
     FakeFollowedChannel.records = [channel]
@@ -328,12 +337,12 @@ async def test_autosummary_poll_only_enqueues_videos_released_after_channel_was_
         ),
         HolodexVideo("after", "After", None, added_at + timedelta(seconds=1), "First"),
     ]
-    cog.holodex.fetch_channel_videos_since = AsyncMock(return_value=videos)
-    cog._enqueue_new_video = AsyncMock()
+    poller.holodex.fetch_channel_videos_since = AsyncMock(return_value=videos)
+    poller._enqueue_new_video = AsyncMock()
 
-    await cog.check_new_videos()
+    await poller.check_new_videos()
 
-    cog._enqueue_new_video.assert_awaited_once_with(videos[1], channel)
+    poller._enqueue_new_video.assert_awaited_once_with(videos[1], channel)
 
 
 @pytest.mark.asyncio
@@ -341,10 +350,10 @@ async def test_autosummary_poll_only_enqueues_videos_released_after_channel_was_
 async def test_autosummary_enqueue_skips_ignored_and_duplicate_videos(
     monkeypatch, status
 ):
-    cog = make_autosummary()
+    poller = HolodexPoller(make_worker_bot())
     channel = FakeFollowedChannel("UC1", "Test")
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
+        polling_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
     ignored = HolodexVideo(
         id="ignored",
@@ -354,7 +363,7 @@ async def test_autosummary_enqueue_skips_ignored_and_duplicate_videos(
         channel_name="Test",
     )
 
-    await cog._enqueue_new_video(ignored, channel)
+    await poller._enqueue_new_video(ignored, channel)
 
     assert FakeSummaryJob.records == []
 
@@ -376,7 +385,7 @@ async def test_autosummary_enqueue_skips_ignored_and_duplicate_videos(
         channel_name="Test",
     )
 
-    await cog._enqueue_new_video(duplicate, channel)
+    await poller._enqueue_new_video(duplicate, channel)
 
     assert FakeSummaryJob.records == [existing]
 
@@ -385,11 +394,11 @@ async def test_autosummary_enqueue_skips_ignored_and_duplicate_videos(
 async def test_autosummary_only_enqueues_unignored_topic_videos_published_after_removal(
     monkeypatch,
 ):
-    cog = make_autosummary()
+    poller = HolodexPoller(make_worker_bot())
     channel = FakeFollowedChannel("UC1", "Test")
     removed_at = datetime.now(UTC)
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(side_effect=[True, False])
+        polling_module, "policy_ignores_video", AsyncMock(side_effect=[True, False])
     )
     before_removal = HolodexVideo(
         "before", "Before", "shorts", removed_at - timedelta(seconds=1), "Test"
@@ -398,8 +407,8 @@ async def test_autosummary_only_enqueues_unignored_topic_videos_published_after_
         "after", "After", "shorts", removed_at + timedelta(seconds=1), "Test"
     )
 
-    await cog._enqueue_new_video(before_removal, channel)
-    await cog._enqueue_new_video(after_removal, channel)
+    await poller._enqueue_new_video(before_removal, channel)
+    await poller._enqueue_new_video(after_removal, channel)
 
     assert [job.video_id for job in FakeSummaryJob.records] == ["after"]
 
@@ -407,7 +416,7 @@ async def test_autosummary_only_enqueues_unignored_topic_videos_published_after_
 @pytest.mark.asyncio
 async def test_addignoredtopic_does_not_require_manage_guild_permission(monkeypatch):
     """Discord integration permissions, not bot code, control topic commands."""
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     interaction = FakeInteraction()
     interaction.guild_id = 123
     interaction.permissions = SimpleNamespace(manage_guild=False)
@@ -415,9 +424,9 @@ async def test_addignoredtopic_does_not_require_manage_guild_permission(monkeypa
         topic_id="shorts", effective_at=datetime(2026, 9, 22, 12, tzinfo=UTC)
     )
     setter = AsyncMock(return_value=(True, policy))
-    monkeypatch.setattr(autosummary_module, "set_auto_summary_topic_policy", setter)
+    monkeypatch.setattr(commands_module, "set_auto_summary_topic_policy", setter)
 
-    await Autosummary.addignoredtopic.callback(cog, interaction, "shorts")
+    await AutosummaryCommands.addignoredtopic.callback(cog, interaction, "shorts")
 
     setter.assert_awaited_once_with("shorts", ignored=True)
     assert interaction.response.sent == (
@@ -430,15 +439,15 @@ async def test_addignoredtopic_does_not_require_manage_guild_permission(monkeypa
 async def test_removeignoredtopic_is_idempotent_for_an_already_allowed_topic(
     monkeypatch,
 ):
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     interaction = FakeInteraction()
     monkeypatch.setattr(
-        autosummary_module,
+        commands_module,
         "set_auto_summary_topic_policy",
         AsyncMock(return_value=(False, None)),
     )
 
-    await Autosummary.removeignoredtopic.callback(cog, interaction, "unlisted")
+    await AutosummaryCommands.removeignoredtopic.callback(cog, interaction, "unlisted")
 
     assert (
         interaction.response.sent
@@ -449,12 +458,12 @@ async def test_removeignoredtopic_is_idempotent_for_an_already_allowed_topic(
 
 @pytest.mark.asyncio
 async def test_autosummary_enqueue_sets_ready_and_delayed_attempt_times(monkeypatch):
-    cog = make_autosummary()
+    poller = HolodexPoller(make_worker_bot())
     channel = FakeFollowedChannel("UC1", "Test")
     ready_at = datetime.now(UTC) - timedelta(hours=3)
     ready_video = HolodexVideo("ready", "Ready", None, ready_at, "Test")
 
-    await cog._enqueue_new_video(ready_video, channel)
+    await poller._enqueue_new_video(ready_video, channel)
 
     ready_pending = FakeSummaryJob.records[-1]
     assert ready_pending.video_id == "ready"
@@ -465,7 +474,7 @@ async def test_autosummary_enqueue_sets_ready_and_delayed_attempt_times(monkeypa
         "delayed", "Delayed", None, delayed_at, "Test", duration=1800
     )
 
-    await cog._enqueue_new_video(delayed_video, channel)
+    await poller._enqueue_new_video(delayed_video, channel)
 
     delayed_pending = FakeSummaryJob.records[-1]
     assert abs(
@@ -570,14 +579,12 @@ async def test_autosummary_channel_lookup_skips_missing_or_invalid_configuration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("topics", [[], ["Art", "shorts"]])
 async def test_listignoredtopics_uses_current_ignored_topics(monkeypatch, topics):
-    cog = make_autosummary()
+    cog = AutosummaryCommands(make_worker_bot())
     interaction = FakeInteraction()
     get_topics = AsyncMock(return_value=topics)
-    monkeypatch.setattr(
-        autosummary_module, "get_ignored_auto_summary_topics", get_topics
-    )
+    monkeypatch.setattr(commands_module, "get_ignored_auto_summary_topics", get_topics)
 
-    await Autosummary.listignoredtopics.callback(cog, interaction)
+    await AutosummaryCommands.listignoredtopics.callback(cog, interaction)
 
     get_topics.assert_awaited_once_with()
     assert interaction.response.sent == (
@@ -586,3 +593,28 @@ async def test_listignoredtopics_uses_current_ignored_topics(monkeypatch, topics
         else "No topics are ignored for automatic summaries."
     )
     assert interaction.response.sent_kwargs == {"ephemeral": True}
+
+
+@pytest.mark.asyncio
+async def test_poll_queues_new_videos_before_processing_due_jobs():
+    calls = []
+    cog = Autosummary(make_worker_bot(), start_polling=False)
+    cog.poller.check_new_videos = AsyncMock(side_effect=lambda: calls.append("check"))
+    cog.worker.process_due_videos = AsyncMock(side_effect=lambda: calls.append("run"))
+
+    await cog.poll_loop.coro(cog)
+
+    assert calls == ["check", "run"]
+
+
+@pytest.mark.asyncio
+async def test_autosummary_extension_registers_both_cogs():
+    never_ready = AsyncMock(side_effect=asyncio.Event().wait)
+    bot = make_worker_bot(add_cog=AsyncMock(), wait_until_ready=never_ready)
+
+    await autosummary_setup(bot)
+
+    cogs = [call.args[0] for call in bot.add_cog.await_args_list]
+    assert [type(cog) for cog in cogs] == [AutosummaryCommands, Autosummary]
+    assert cogs[1].poll_loop.is_running()
+    cogs[1].cog_unload()

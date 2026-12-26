@@ -6,8 +6,8 @@ import pytest
 from discord_fakes import make_text_channel, reload_job
 from workers import make_auto_worker, make_worker_bot
 
-import vsummary.cogs.autosummary.autosummary as autosummary_module
-from vsummary.cogs.autosummary.autosummary import Autosummary
+import vsummary.cogs.autosummary.worker as worker_module
+from vsummary.cogs.autosummary.worker import AutoSummaryWorker
 from vsummary.model.channel import JobStatus, SummaryJob
 from vsummary.model.video import Topic
 from vsummary.settings import RuntimeConfig
@@ -75,7 +75,7 @@ class FakeJob:
 
 @pytest.fixture(autouse=True)
 def fake_job_persistence(monkeypatch):
-    original = Autosummary._save_item
+    original = AutoSummaryWorker._save_item
 
     async def save(cog, job):
         if isinstance(job, FakeJob):
@@ -83,7 +83,7 @@ def fake_job_persistence(monkeypatch):
             return True
         return await original(cog, job)
 
-    monkeypatch.setattr(Autosummary, "_save_item", save)
+    monkeypatch.setattr(AutoSummaryWorker, "_save_item", save)
 
 
 def make_youtube_fallback_job(*, enabled=True, retry_count=1):
@@ -493,7 +493,7 @@ async def test_generation_cancels_when_refreshed_topic_is_ignored(monkeypatch):
     published_at = datetime(2026, 9, 20, tzinfo=UTC)
 
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
+        worker_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
     cog = make_auto_worker(
         holodex=SimpleNamespace(get_video_topic=AsyncMock(return_value="SHORTS"))
@@ -515,7 +515,7 @@ async def test_cancellation_persists_and_releases_claimed_job(monkeypatch):
     published_at = datetime(2026, 9, 20, tzinfo=UTC)
 
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
+        worker_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
     collection = SimpleNamespace(
         update_one=AsyncMock(return_value=SimpleNamespace(matched_count=1))
@@ -558,7 +558,7 @@ async def test_generation_uses_policy_effective_at_video_publication(monkeypatch
     published_at = datetime(2026, 9, 20, tzinfo=UTC)
 
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(return_value=False)
+        worker_module, "policy_ignores_video", AsyncMock(return_value=False)
     )
     cog = make_auto_worker(
         summary_service=SimpleNamespace(
@@ -605,7 +605,7 @@ async def test_second_topic_refresh_can_still_cancel_ignored_video(monkeypatch):
     published_at = datetime(2026, 9, 20, tzinfo=UTC)
 
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
+        worker_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
     cog = make_auto_worker(
         holodex=SimpleNamespace(
@@ -629,7 +629,7 @@ async def test_missing_topic_is_retried_before_generation(monkeypatch):
     published_at = datetime(2026, 9, 20, tzinfo=UTC)
 
     monkeypatch.setattr(
-        autosummary_module, "policy_ignores_video", AsyncMock(return_value=True)
+        worker_module, "policy_ignores_video", AsyncMock(return_value=True)
     )
     cog = make_auto_worker(
         holodex=SimpleNamespace(get_video_topic=AsyncMock(side_effect=[None, "shorts"]))

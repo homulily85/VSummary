@@ -3,8 +3,8 @@
 import pytest
 from summary_fakes import FakeFollowedChannel, FakeSummaryJob, FakeVideoRecord
 
-import vsummary.cogs.autosummary.autosummary as autosummary_module
 import vsummary.util.summarizer as summarizer_util
+from vsummary.cogs.autosummary import commands, polling
 
 
 @pytest.fixture
@@ -16,5 +16,6 @@ def fake_storage(monkeypatch):
     FakeFollowedChannel.records = []
     FakeFollowedChannel.find_one_result = None
     monkeypatch.setattr(summarizer_util, "VideoSummary", FakeVideoRecord)
-    monkeypatch.setattr(autosummary_module, "FollowedChannel", FakeFollowedChannel)
-    monkeypatch.setattr(autosummary_module, "SummaryJob", FakeSummaryJob)
+    for module in (commands, polling):
+        monkeypatch.setattr(module, "FollowedChannel", FakeFollowedChannel)
+        monkeypatch.setattr(module, "SummaryJob", FakeSummaryJob)

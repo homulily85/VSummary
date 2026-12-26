@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from vsummary.cogs.autosummary.autosummary import Autosummary
+from vsummary.cogs.autosummary.worker import AutoSummaryWorker
 from vsummary.cogs.manualsummary.manualsummary import ManualSummary
 from vsummary.util.video_work import VideoWorkCoordinator
 
@@ -24,7 +24,7 @@ def make_worker_bot(**overrides):
 
 def make_auto_worker(bot=None, *, worker_id="worker", **services):
     """Build an idle automatic worker from a bot, or from ``make_worker_bot`` options."""
-    return _make_worker(Autosummary, bot, worker_id, services, start_polling=False)
+    return _make_worker(AutoSummaryWorker, bot, worker_id, services)
 
 
 def make_manual_worker(bot=None, *, worker_id="worker", **services):
@@ -32,9 +32,9 @@ def make_manual_worker(bot=None, *, worker_id="worker", **services):
     return _make_worker(ManualSummary, bot, worker_id, services, start_worker=False)
 
 
-def _make_worker(cog_type, bot, worker_id, services, **options):
+def _make_worker(worker_type, bot, worker_id, services, **options):
     if bot is not None and services:
         raise TypeError("pass either a bot or its services")
-    cog = cog_type(bot or make_worker_bot(**services), **options)
-    cog.worker_id = worker_id
-    return cog
+    worker = worker_type(bot or make_worker_bot(**services), **options)
+    worker.worker_id = worker_id
+    return worker

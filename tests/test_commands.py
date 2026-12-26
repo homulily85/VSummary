@@ -29,7 +29,7 @@ from workers import make_worker_bot
 import vsummary.cogs.summarizer.summarizer as summarizer_module
 import vsummary.util.summarizer as summarizer_util
 from vsummary.bot import Bot
-from vsummary.cogs.autosummary.autosummary import Autosummary
+from vsummary.cogs.autosummary.commands import AutosummaryCommands
 from vsummary.cogs.summarizer.summarizer import Summarizer
 from vsummary.model.channel import (
     JobStatus,
@@ -70,9 +70,10 @@ def test_deletecache_command_has_one_required_argument_and_existing_access_model
         (parameter.display_name, parameter.required) for parameter in command.parameters
     ] == [("video_url_or_id", True)]
     assert (
-        command.default_permissions == Autosummary.addignoredtopic.default_permissions
+        command.default_permissions
+        == AutosummaryCommands.addignoredtopic.default_permissions
     )
-    assert command.checks == Autosummary.addignoredtopic.checks
+    assert command.checks == AutosummaryCommands.addignoredtopic.checks
 
 
 @pytest.mark.asyncio
@@ -856,7 +857,7 @@ def test_management_commands_default_to_server_managers():
         "canceljob",
     }
     commands = [
-        *Autosummary.__cog_app_commands__,
+        *AutosummaryCommands.__cog_app_commands__,
         *Summarizer.__cog_app_commands__,
     ]
     restricted = {c.name for c in commands if c.default_permissions is not None}

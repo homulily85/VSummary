@@ -26,7 +26,7 @@ from summary_fakes import (
 )
 from workers import make_worker_bot
 
-import vsummary.cogs.autosummary.autosummary as autosummary_module
+import vsummary.cogs.autosummary.worker as worker_module
 import vsummary.cogs.manualsummary.manualsummary as manualsummary_module
 import vsummary.util.summarizer as summarizer_util
 from vsummary.model.channel import (
@@ -647,7 +647,7 @@ async def test_topic_policy_failure_does_not_start_the_audio_fallback(monkeypatc
     cog, job = make_worker_job(FakeNotebookClient(), config, "automatic")
     cog.holodex.get_video_topic.return_value = "shorts"
     monkeypatch.setattr(
-        autosummary_module,
+        worker_module,
         "policy_ignores_video",
         AsyncMock(side_effect=RuntimeError("MongoDB offline")),
     )

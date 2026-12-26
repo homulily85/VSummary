@@ -1,0 +1,157 @@
+"""Find new streams on followed channels and queue their summary jobs."""
+
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+from pymongo.errors import DuplicateKeyError
+
+from vsummary.logging import log_event
+from vsummary.model.channel import (
+    FollowedChannel,
+    SummaryJob,
+)
+from vsummary.settings import (
+    RuntimeConfig,
+    runtime_config,
+)
+from vsummary.util.auto_summary_topics import (
+    policy_ignores_video,
+)
+from vsummary.util.holodex import (
+    HolodexVideo,
+)
+
+if TYPE_CHECKING:
+    from vsummary.bot import Bot
+
+logger = logging.getLogger(__name__)
+
+HOLODEX_PAGE_SIZE = 50
+
+
+class HolodexPoller:
+    """Queue one automatic job for each eligible stream on followed channels."""
+
+    def __init__(self, bot: "Bot"):
+        """Bind the poller to the bot's Holodex client and settings."""
+        self.settings = bot.settings
+        self.holodex = bot.holodex
+
+    @property
+    def config(self) -> RuntimeConfig:
+        """Effective operational settings for scheduling jobs."""
+        return runtime_config(self.settings)
+
+    async def check_new_videos(self):
+        """Poll followed channels and queue eligible streams.
+
+        Log individual channel failures and continue with the remaining subscriptions.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the followed channel list cannot be loaded.
+        """
+        channels = await FollowedChannel.find().to_list()
+        for channel in channels:
+            try:
+                videos = await self.holodex.fetch_channel_videos_since(
+                    channel.channel_id,
+                    channel.added_at,
+                    page_size=HOLODEX_PAGE_SIZE,
+                )
+                for video in videos:
+                    if video.available_at <= channel.added_at:
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "Skipping video %s released before channel %s was added.",
+                            video.video_id,
+                            channel.channel_id,
+                            video_id=video.video_id,
+                            channel_id=channel.channel_id,
+                        )
+                        continue
+                    await self._enqueue_new_video(video, channel)
+            except Exception:
+                logger.exception(
+                    "Failed to poll channel %s",
+                    channel.channel_id,
+                    extra={"context": {"channel_id": channel.channel_id}},
+                )
+
+    async def _enqueue_new_video(self, video: HolodexVideo, channel):
+        """Queue a stream unless its topic is ignored.
+
+        Schedule eligible streams no earlier than their estimated end time plus the
+        transcript delay. Treat existing jobs and concurrent duplicate inserts as
+        already queued.
+
+        Args:
+            video: Holodex stream with publication time, duration, and optional topic.
+            channel: Subscription whose metadata is copied into the job.
+
+        Raises:
+            ValueError: If the topic ID is blank or its publication timestamp is naive.
+            pymongo.errors.PyMongoError: If a policy read or job read or write fails.
+        """
+        if video.topic_id is not None and await policy_ignores_video(
+            video.topic_id,
+            video.available_at,
+        ):
+            log_event(
+                logger,
+                logging.INFO,
+                "Skipping ignored video %s (topic %s)",
+                video.video_id,
+                video.topic_id,
+                video_id=video.video_id,
+                channel_id=channel.channel_id,
+                topic_id=video.topic_id,
+            )
+            return
+
+        existing = await SummaryJob.find_one(
+            {
+                "job_type": "auto",
+                "channel_id": channel.channel_id,
+                "video_id": video.video_id,
+            }
+        )
+        if existing:
+            return
+
+        next_attempt = max(
+            datetime.now(UTC),
+            video.available_at
+            + timedelta(seconds=video.duration + self.config.transcript_delay_seconds),
+        )
+        job = SummaryJob(
+            job_type="auto",
+            video_id=video.video_id,
+            channel_id=channel.channel_id,
+            channel_name=channel.name,
+            title=video.title,
+            available_at=video.available_at,
+            next_attempt_at=next_attempt,
+        )
+        try:
+            await job.save()
+        except DuplicateKeyError:
+            log_event(
+                logger,
+                logging.INFO,
+                "Video %s was already queued by another poller",
+                video.video_id,
+                video_id=video.video_id,
+                channel_id=channel.channel_id,
+            )
+            return
+        log_event(
+            logger,
+            logging.INFO,
+            "Queued video %s for auto-summary.",
+            video.video_id,
+            video_id=video.video_id,
+            channel_id=channel.channel_id,
+            job_id=str(job.id),
+        )

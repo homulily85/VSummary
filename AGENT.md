@@ -97,7 +97,10 @@ src/vsummary/
 │   ├── manualsummary/
 │   │   └── manualsummary.py # worker for queued /topics and /detail jobs
 │   └── autosummary/
-│       └── autosummary.py # channel and topic commands, Holodex polling, worker
+│       ├── autosummary.py # polling loop and extension setup
+│       ├── commands.py  # channel and ignored-topic commands
+│       ├── polling.py   # finds new streams and queues their jobs
+│       └── worker.py    # generates and delivers automatic jobs
 ├── model/
 │   ├── video.py          # Topic and VideoSummary documents
 │   └── channel.py        # FollowedChannel, SummaryJob, and topic policy documents
@@ -335,7 +338,7 @@ Key points an agent should know before touching `util/summarizer.py`:
   `defer()` and each follow-up or `send_message()` call, including error replies.
   Only the `/topics` and `/detail` job output, which the `ManualSummary` worker
   sends to the channel, is public.
-- `Autosummary` claims due jobs atomically before processing them. Keep
+- `AutoSummaryWorker` claims due jobs atomically before processing them. Keep
   generation and Discord delivery as separate retryable phases, and preserve
   the persisted summary payload across delivery failures.
 - `/topics`, `/detail` and automatic results are embeds built and sent by
