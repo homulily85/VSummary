@@ -16,15 +16,15 @@ from vsummary.model.channel import (
     JobStatus,
     SummaryJob,
 )
-from vsummary.model.video import Topic
 from vsummary.services.notebook_quota import NotebookQuotaExceeded
 from vsummary.services.result_cards import (
     format_detail_chunks,
     resolve_detail_destination,
     send_detail_card,
 )
+from vsummary.services.summary_generation import generate_for_job
 from vsummary.services.summary_jobs import SummaryJobService
-from vsummary.services.summary_retry import source_failure
+from vsummary.services.summary_retry import AudioFallbackDisabledError
 from vsummary.settings import (
     RuntimeConfig,
     runtime_config,
@@ -50,9 +50,7 @@ from vsummary.util.permissions import (
 from vsummary.util.summarizer import (
     PermanentSummaryError,
     TransientSummaryError,
-    retry_invalid_summary_response,
 )
-from vsummary.util.video import VideoRef
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
@@ -313,100 +311,19 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If a job checkpoint cannot be saved.
         """
         if not job.summary_details:
-            ref = VideoRef(source="youtube", video_id=job.video_id)
-            use_youtube_audio = job.youtube_audio_fallback
-            if use_youtube_audio and not self.config.youtube_yt_dlp_fallback_enabled:
-                job.last_error = "YouTube audio fallback is disabled."
-                self.jobs.prepare_failure(job, self._failure_message(job))
-                self.jobs.release(job)
-                await self._save_item(job)
-                return False
-            generation_options = (
-                {"use_youtube_audio": True} if use_youtube_audio else {}
+            details = await generate_for_job(
+                job,
+                self.summary_service.summarize,
+                self._fail,
+                config=self.config,
+                video_work=self.bot.video_work,
+                prepare=lambda _: self._topic_is_allowed(job),
             )
-            generation_started = False
-
-            async def generate_summary():
-                """Generate details for the enclosing job using its selected source mode.
-
-                Returns:
-                    Ordered topic details from the shared summary service.
-
-                Raises:
-                    SummaryServiceError: If the service classifies a generation failure.
-                    notebooklm.NotebookLMError: If another NotebookLM error propagates.
-                    pymongo.errors.PyMongoError: If a cache operation fails.
-                """
-                return await self.summary_service.summarize(ref, **generation_options)
-
-            try:
-                topic_id = await self._refresh_video_topic(job)
-                if topic_id is not None and await policy_ignores_video(
-                    topic_id,
-                    job.available_at,
-                ):
-                    job.status = JobStatus.CANCELLED
-                    job.last_error = None
-                    self.jobs.release(job)
-                    saved = await self._save_item(job)
-                    if saved:
-                        log_event(
-                            logger,
-                            logging.INFO,
-                            "Cancelled auto-summary for ignored video %s (topic %s).",
-                            job.video_id,
-                            topic_id,
-                            **self._job_context(job, topic_id=topic_id),
-                        )
-                    return False
-                async with self.bot.video_work.for_video(ref):
-                    generation_started = True
-                    details = (
-                        await generate_summary()
-                        if use_youtube_audio
-                        else await retry_invalid_summary_response(
-                            generate_summary,
-                            retries=self.config.invalid_summary_retries,
-                        )
-                    )
-                job.summary_details = [self._as_topic(detail) for detail in details]
-            except NotebookQuotaExceeded as exc:
-                await self._handle_source_error(job, exc)
+            if details is None:
                 return False
-            except (PermanentSummaryError, PermanentHolodexError) as exc:
-                logger.warning(
-                    "Permanent summary source failure for %s",
-                    job.video_id,
-                    exc_info=True,
-                    extra={"context": self._job_context(job)},
-                )
-                await self._handle_source_error(job, exc, permanent=True)
-                return False
-            except (TransientSummaryError, TransientHolodexError) as exc:
-                logger.warning(
-                    "Transient summary source failure for %s",
-                    job.video_id,
-                    exc_info=True,
-                    extra={"context": self._job_context(job)},
-                )
-                await self._handle_source_error(
-                    job, exc, allow_youtube_fallback=generation_started
-                )
-                return False
-            except Exception as exc:
-                logger.exception(
-                    "Unexpected summary error for %s",
-                    job.video_id,
-                    extra={"context": self._job_context(job)},
-                )
-                await self._handle_source_error(
-                    job, exc, allow_youtube_fallback=generation_started
-                )
-                return False
+            job.summary_details = details
 
-        job.generated_at = datetime.now(UTC)
-        job.status = JobStatus.READY_TO_DELIVER
-        job.last_error = None
+        self.jobs.mark_generated(job)
         saved = await self._save_item(job)
         if saved:
             log_event(
@@ -417,6 +334,38 @@ class Autosummary(commands.Cog):
                 **self._job_context(job),
             )
         return saved
+
+    async def _topic_is_allowed(self, job: SummaryJob) -> bool:
+        """Refresh the video's topic and cancel the job if the topic is ignored.
+
+        Args:
+            job: Automatic job about to generate its summary.
+
+        Returns:
+            Whether generation may continue.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the policy cannot be read or the
+                cancellation cannot be saved.
+        """
+        topic_id = await self._refresh_video_topic(job)
+        if topic_id is None or not await policy_ignores_video(
+            topic_id, job.available_at
+        ):
+            return True
+        job.status = JobStatus.CANCELLED
+        job.last_error = None
+        self.jobs.release(job)
+        if await self._save_item(job):
+            log_event(
+                logger,
+                logging.INFO,
+                "Cancelled auto-summary for ignored video %s (topic %s).",
+                job.video_id,
+                topic_id,
+                **self._job_context(job, topic_id=topic_id),
+            )
+        return False
 
     async def _refresh_video_topic(self, job: SummaryJob) -> str | None:
         """Try twice to refresh the video's Holodex topic.
@@ -471,12 +420,11 @@ class Autosummary(commands.Cog):
             Whether delivery and final persistence both succeeded.
 
         Raises:
-            KeyError: If a detail mapping lacks its topic name.
             pymongo.errors.PyMongoError: If a job checkpoint cannot be saved.
         """
         if not job.delivery_chunks:
             job.delivery_chunks, job.detail_headings = format_detail_chunks(
-                [self._as_topic(detail) for detail in job.summary_details]
+                job.summary_details
             )
             job.delivery_chunk_index = 0
         has_cards = bool(job.detail_headings) and not job.failure_notice
@@ -518,16 +466,21 @@ class Autosummary(commands.Cog):
             checkpoint_each_chunk=has_cards,
         )
 
-    async def _handle_source_error(
-        self, job, exc=None, permanent=False, *, allow_youtube_fallback=False
-    ):
-        """Apply generation retry policy, release the lease, and save the outcome.
+    async def _fail(
+        self,
+        job: SummaryJob,
+        exc: Exception,
+        *,
+        permanent: bool = False,
+        allow_youtube_fallback: bool = False,
+    ) -> bool:
+        """Log a generation failure and schedule the job's next action.
 
         Args:
             job: Automatic job whose generation failed.
-            exc: Error to record, or ``None`` to use a generic generation error.
-            permanent: Whether the failure immediately requires a notice.
-            allow_youtube_fallback: Whether exhausted native retries may switch to
+            exc: Error to log and record.
+            permanent: Whether to prepare a notice immediately.
+            allow_youtube_fallback: Whether exhausted native attempts may switch to
                 audio.
 
         Returns:
@@ -536,18 +489,28 @@ class Autosummary(commands.Cog):
         Raises:
             pymongo.errors.PyMongoError: If the save fails.
         """
-        exc = exc or RuntimeError("summary generation failed")
-        terminal = source_failure(
+        if not isinstance(exc, (NotebookQuotaExceeded, AudioFallbackDisabledError)):
+            if isinstance(exc, PermanentSummaryError):
+                level, text = logging.WARNING, "Permanent summary source failure for %s"
+            elif isinstance(exc, TransientSummaryError):
+                level, text = logging.WARNING, "Transient summary source failure for %s"
+            else:
+                level, text = logging.ERROR, "Unexpected summary error for %s"
+            logger.log(
+                level,
+                text,
+                job.video_id,
+                exc_info=exc,
+                extra={"context": self._job_context(job)},
+            )
+        return await self.jobs.fail_generation(
             job,
             exc,
-            self.config,
+            lambda: self._failure_message(job),
+            self._save_item,
             permanent=permanent,
             allow_youtube_fallback=allow_youtube_fallback,
         )
-        if terminal:
-            self.jobs.prepare_failure(job, self._failure_message(job))
-        self.jobs.release(job)
-        return await self._save_item(job)
 
     def _failure_message(self, job: SummaryJob):
         """Format a notice describing a generation failure and the attempted source modes.
@@ -666,24 +629,6 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If the save fails.
         """
         return await self.jobs.save_owned(job)
-
-    @staticmethod
-    def _as_topic(detail) -> Topic:
-        """Convert a persisted detail mapping to a topic if needed.
-
-        Args:
-            detail: Topic object or mapping with a topic name and optional explanation.
-
-        Returns:
-            Original topic or a new topic built from the mapping.
-
-        Raises:
-            KeyError: If a mapping lacks its topic name.
-            pydantic.ValidationError: If mapping values fail topic validation.
-        """
-        if isinstance(detail, Topic):
-            return detail
-        return Topic(name=detail["topic_name"], detail=detail.get("detail"))
 
     @app_commands.command(
         name="addignoredtopic",

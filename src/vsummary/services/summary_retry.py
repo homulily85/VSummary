@@ -7,6 +7,13 @@ from vsummary.services.notebook_quota import NotebookQuotaExceeded
 from vsummary.settings import RuntimeConfig
 
 
+class AudioFallbackDisabledError(Exception):
+    """End a queued YouTube audio attempt after the fallback was turned off."""
+
+    def __init__(self) -> None:
+        super().__init__("YouTube audio fallback is disabled.")
+
+
 def source_failure(
     job: SummaryJob,
     exc: Exception,
@@ -36,6 +43,9 @@ def source_failure(
         job.next_attempt_at = exc.retry_at
         job.last_error = str(exc)
         return False
+    if isinstance(exc, AudioFallbackDisabledError):
+        job.last_error = str(exc)
+        return True
     job.retry_count += 1
     job.last_error = str(exc)
     if (

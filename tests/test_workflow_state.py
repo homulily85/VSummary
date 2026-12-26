@@ -122,7 +122,7 @@ async def test_auto_job_backoff_uses_operational_config():
     )
     for delay in (7, 21):
         before = datetime.now(UTC)
-        await cog._handle_source_error(job, RuntimeError("offline"))
+        await cog._fail(job, RuntimeError("offline"))
         assert delay <= (job.next_attempt_at - before).total_seconds() < delay + 1
 
 
@@ -437,7 +437,7 @@ async def test_source_failure_uses_configured_retry_limit_in_notification():
     job = FakeJob()
     job.retry_count = 1
 
-    await cog._handle_source_error(job, RuntimeError("no transcript"))
+    await cog._fail(job, RuntimeError("no transcript"))
 
     assert job.status is JobStatus.READY_TO_DELIVER
     assert job.failure_notice

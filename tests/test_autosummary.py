@@ -19,6 +19,7 @@ from vsummary.cogs.autosummary.autosummary import Autosummary
 from vsummary.model.channel import (
     JobStatus,
 )
+from vsummary.model.video import Topic
 from vsummary.settings import RuntimeConfig, Settings
 from vsummary.util.holodex import (
     ChannelNotFoundError,
@@ -494,8 +495,8 @@ async def test_autosummary_processes_success_and_posts_summary(monkeypatch):
         "summarize",
         AsyncMock(
             return_value=[
-                {"topic_name": "Intro", "detail": "Details"},
-                {"topic_name": "Outro", "detail": "More details"},
+                Topic(name="Intro", detail="Details"),
+                Topic(name="Outro", detail="More details"),
             ]
         ),
     )
@@ -524,7 +525,7 @@ async def test_autosummary_retries_then_marks_video_failed_and_posts_failure(
         next_attempt_at=datetime.now(UTC),
         retry_count=0,
     )
-    await cog._handle_source_error(retry_item)
+    await cog._fail(retry_item, RuntimeError("summary generation failed"))
 
     assert retry_item.status is JobStatus.QUEUED
     assert retry_item.retry_count == 1
@@ -540,7 +541,7 @@ async def test_autosummary_retries_then_marks_video_failed_and_posts_failure(
         next_attempt_at=datetime.now(UTC),
         retry_count=4,
     )
-    await cog._handle_source_error(failed_item)
+    await cog._fail(failed_item, RuntimeError("summary generation failed"))
 
     assert failed_item.status is JobStatus.READY_TO_DELIVER
     assert target.messages == []

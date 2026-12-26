@@ -169,12 +169,12 @@ async def test_manual_summary_excludes_ineligible_audio_fallbacks(
         (
             ManualSummaryOperation.DETAIL_ONE,
             "get_topic_details",
-            {"topic_name": "Intro", "detail": "Details"},
+            Topic(name="Intro", detail="Details"),
         ),
         (
             ManualSummaryOperation.DETAIL_ALL,
             "get_topic_details_all",
-            [{"topic_name": "Intro", "detail": "Details"}],
+            [Topic(name="Intro", detail="Details")],
         ),
     ],
 )
@@ -686,12 +686,12 @@ async def test_twitch_audio_failure_is_logged_with_video_context(monkeypatch, ca
         (
             ManualSummaryOperation.DETAIL_ONE,
             "get_topic_details",
-            {"topic_name": "Introduction", "detail": "Details"},
+            Topic(name="Introduction", detail="Details"),
         ),
         (
             ManualSummaryOperation.DETAIL_ALL,
             "get_topic_details_all",
-            [{"topic_name": "Introduction", "detail": "Details"}],
+            [Topic(name="Introduction", detail="Details")],
         ),
     ],
 )
@@ -818,15 +818,15 @@ async def generate_details(monkeypatch, details, *, index=None, **job_options):
 
 
 TWO_DETAILS = [
-    {"topic_name": "Intro", "detail": "First"},
-    {"topic_name": "Outro", "detail": "Last"},
+    Topic(name="Intro", detail="First"),
+    Topic(name="Outro", detail="Last"),
 ]
 
 
 @pytest.mark.asyncio
 async def test_detail_is_posted_as_a_numbered_card(monkeypatch):
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "*Intro*", "detail": "**Bold** text"}], index=2
+        monkeypatch, [Topic(name="*Intro*", detail="**Bold** text")], index=2
     )
     channel, message, _ = make_text_channel()
     cog.bot.get_channel = lambda _: channel
@@ -850,7 +850,7 @@ async def test_detail_is_posted_as_a_numbered_card(monkeypatch):
 async def test_long_detail_is_split_into_labelled_parts(monkeypatch, letter):
     detail = letter * 5000
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "Intro", "detail": detail}], index=0
+        monkeypatch, [Topic(name="Intro", detail=detail)], index=0
     )
     channel, _, _ = make_text_channel()
     cog.bot.get_channel = lambda _: channel
@@ -872,7 +872,7 @@ async def test_detail_card_without_metadata_or_a_linkable_url(monkeypatch):
         manualsummary_module, "get_video_metadata", AsyncMock(return_value=None)
     )
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "Intro", "detail": "Text"}], index=0
+        monkeypatch, [Topic(name="Intro", detail="Text")], index=0
     )
     job.title = job.channel_name = None
     job.source = "yt_dlp"
@@ -892,7 +892,7 @@ async def test_detail_card_without_metadata_or_a_linkable_url(monkeypatch):
 @pytest.mark.parametrize("rejected", [False, True])
 async def test_detail_falls_back_to_bounded_text(monkeypatch, rejected):
     cog, job = await generate_details(
-        monkeypatch, [{"topic_name": "Intro", "detail": "x" * 4000}], index=0
+        monkeypatch, [Topic(name="Intro", detail="x" * 4000)], index=0
     )
     channel, _, _ = make_text_channel(embeds=rejected)
     if rejected:

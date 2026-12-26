@@ -108,12 +108,12 @@ async def test_large_topic_inventories_keep_every_topic_with_bounded_chat_reques
         result = await summarizer_util.get_topic_details(
             client, VIDEO_REF, 50, config=config
         )
-        assert result == {"topic_name": names[50], "detail": "Selected details"}
+        assert result == Topic(name=names[50], detail="Selected details")
     elif operation == "all":
         result = await summarizer_util.get_topic_details_all(
             client, VIDEO_REF, config=config
         )
-        assert [item["topic_name"] for item in result] == names
+        assert [item.name for item in result] == names
     else:
         result = await NotebookLMSummaryService(client, config=config).summarize(
             VIDEO_REF
@@ -254,7 +254,7 @@ async def test_topic_cache_separates_languages_and_preserves_untagged_legacy_dat
         ] == [records[key][0].name]
         assert await summarizer_util.get_topic_details(
             cached_client, VIDEO_REF, 0, config=config
-        ) == {"topic_name": records[key][0].name, "detail": records[key][0].detail}
+        ) == Topic(name=records[key][0].name, detail=records[key][0].detail)
         assert cached_client.prompts == cached_client.created == []
     assert legacy.output_language is None
     assert legacy.topics == [Topic(name="Legacy topic", detail="Legacy details")]
@@ -300,16 +300,16 @@ async def test_missing_details_use_only_the_selected_language_cache(
             client, VIDEO_REF, config=config
         )
         assert result == [
-            {"topic_name": "コンサート", "detail": cached_detail},
-            {"topic_name": "質問", "detail": clean_detail},
+            Topic(name="コンサート", detail=cached_detail),
+            Topic(name="質問", detail=clean_detail),
         ]
     else:
         assert await summarizer_util.get_topic_details(
             client, VIDEO_REF, 1, config=config
-        ) == {"topic_name": "質問", "detail": clean_detail}
+        ) == Topic(name="質問", detail=clean_detail)
         assert await summarizer_util.get_topic_details(
             client, VIDEO_REF, 0, config=config
-        ) == {"topic_name": "コンサート", "detail": cached_detail}
+        ) == Topic(name="コンサート", detail=cached_detail)
     assert english.topics == [
         Topic(name="Concert", detail="English details"),
         Topic(name="Questions"),
@@ -362,12 +362,9 @@ async def test_summarization_pipeline_generates_caches_and_reuses_all_topic_deta
     details = await summarizer_util.get_topic_details_all(client, VIDEO_REF)
 
     assert details == [
-        {"topic_name": "Introduction", "detail": "The speaker introduces the subject."},
-        {
-            "topic_name": "Audience questions",
-            "detail": "The speaker answers questions.",
-        },
-        {"topic_name": "Conclusion", "detail": "The speaker closes the discussion."},
+        Topic(name="Introduction", detail="The speaker introduces the subject."),
+        Topic(name="Audience questions", detail="The speaker answers questions."),
+        Topic(name="Conclusion", detail="The speaker closes the discussion."),
     ]
     assert len(FakeVideoRecord.records) == 1
     assert [topic.detail for topic in FakeVideoRecord.records[0].topics] == [
@@ -424,9 +421,9 @@ async def test_all_topic_details_resume_from_cache_after_generation_error(monkey
 
     retry_client = FakeNotebookClient(answers=["Closing remarks"])
     assert await summarizer_util.get_topic_details_all(retry_client, VIDEO_REF) == [
-        {"topic_name": "Introduction", "detail": "Opening remarks"},
-        {"topic_name": "Discussion", "detail": "Discussion notes"},
-        {"topic_name": "Conclusion", "detail": "Closing remarks"},
+        Topic(name="Introduction", detail="Opening remarks"),
+        Topic(name="Discussion", detail="Discussion notes"),
+        Topic(name="Conclusion", detail="Closing remarks"),
     ]
     assert len(retry_client.prompts) == 1
     assert "'Conclusion'" in retry_client.prompts[0][1]
@@ -662,13 +659,13 @@ async def test_youtube_audio_fallback_preserves_cached_topics_and_completed_deta
         assert await summarizer_util.get_topic_details_all(
             client, VIDEO_REF, use_youtube_audio=True
         ) == [
-            {"topic_name": "Intro", "detail": "Cached details"},
-            {"topic_name": "Outro", "detail": "New details"},
+            Topic(name="Intro", detail="Cached details"),
+            Topic(name="Outro", detail="New details"),
         ]
     else:
         assert await summarizer_util.get_topic_details(
             client, VIDEO_REF, 1, use_youtube_audio=True
-        ) == {"topic_name": "Outro", "detail": "New details"}
+        ) == Topic(name="Outro", detail="New details")
     assert video.topics == [
         Topic(name="Intro", detail="Cached details"),
         Topic(name="Outro", detail="New details"),
@@ -822,6 +819,6 @@ async def test_quota_midway_preserves_details_and_cached_results_bypass_quota():
     cached_client = FakeNotebookClient()
     cached_client.settings.get_usage.return_value = exhausted
     result = await summarizer_util.get_topic_details_all(cached_client, VIDEO_REF)
-    assert [item["detail"] for item in result] == ["First detail", "Second detail"]
+    assert [item.detail for item in result] == ["First detail", "Second detail"]
     cached_client.settings.get_usage.assert_not_awaited()
     assert not cached_client.created

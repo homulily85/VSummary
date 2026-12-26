@@ -187,7 +187,7 @@ class NotebookLMSummaryService:
             pymongo.errors.PyMongoError: If a cache read or write fails.
         """
         try:
-            details = await get_topic_details_all(
+            return await get_topic_details_all(
                 self.client,
                 ref,
                 use_youtube_audio=use_youtube_audio,
@@ -226,9 +226,6 @@ class NotebookLMSummaryService:
                 error_type=type(exc).__name__,
             )
             raise PermanentSummaryError(str(exc)) from exc
-        return [
-            Topic(name=item["topic_name"], detail=item["detail"]) for item in details
-        ]
 
 
 def _topic_boundaries(topics: list[Topic], topic_index: int) -> dict[str, str]:
@@ -638,7 +635,7 @@ async def get_topic_details(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
-):
+) -> Topic:
     """Read or generate the explanation for a single topic.
 
     Save newly generated detail in the language-specific cache and attempt to delete any
@@ -652,7 +649,7 @@ async def get_topic_details(
         config: Language and source preparation options. Defaults to runtime settings.
 
     Returns:
-        Mapping with ``topic_name`` and ``detail`` strings for the selected topic.
+        Copy of the selected topic with its detail.
 
     Raises:
         IndexError: If the topic index falls outside the topic list.
@@ -677,10 +674,7 @@ async def get_topic_details(
 
         if topics[topic_index].detail:
             logger.info("Topic details already exist in database, returning...")
-            return {
-                "topic_name": topics[topic_index].name,
-                "detail": topics[topic_index].detail,
-            }
+            return topics[topic_index].model_copy()
 
         if notebook is None:
             notebook = await _create_notebook_with_source(
@@ -703,10 +697,7 @@ async def get_topic_details(
         detail = _clean_topic_detail(response.answer)
         await video.set({f"topics.{topic_index}.detail": detail})
         logger.info("Topic detail saved to database.")
-        return {
-            "topic_name": topics[topic_index].name,
-            "detail": detail,
-        }
+        return Topic(name=topics[topic_index].name, detail=detail)
     finally:
         if notebook is not None:
             await _safe_delete_notebook(client, notebook.id)
@@ -719,7 +710,7 @@ async def get_topic_details_all(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
-):
+) -> list[Topic]:
     """Return details for all topics, filling in missing explanations.
 
     Reuse saved details and write newly generated details in one update, even if
@@ -732,7 +723,7 @@ async def get_topic_details_all(
         config: Language and source preparation options. Defaults to runtime settings.
 
     Returns:
-        Ordered list of mappings with ``topic_name`` and ``detail`` strings.
+        Ordered copies of the topics with their details.
 
     Raises:
         InvalidSummaryResponse: If topics are invalid or a generated detail contains
@@ -778,7 +769,7 @@ async def get_topic_details_all(
                 detail = _clean_topic_detail(response.answer)
                 detail_updates[f"topics.{i}.detail"] = detail
 
-            results.append({"topic_name": topic.name, "detail": detail})
+            results.append(Topic(name=topic.name, detail=detail))
 
         generation_complete = True
         return results

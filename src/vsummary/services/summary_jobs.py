@@ -10,7 +10,7 @@ from typing import Literal
 from pymongo import ReturnDocument
 
 from vsummary.model.channel import JobStatus, SummaryJob
-from vsummary.services.summary_retry import delivery_failure
+from vsummary.services.summary_retry import delivery_failure, source_failure
 from vsummary.settings import RuntimeConfig
 from vsummary.util.discord import split_message
 
@@ -217,6 +217,51 @@ class SummaryJobService:
         job.delivery_retry_count = 0
         job.status = JobStatus.READY_TO_DELIVER
         job.next_attempt_at = datetime.now(UTC)
+
+    async def fail_generation(
+        self,
+        job: SummaryJob,
+        exc: Exception,
+        describe: Callable[[], str],
+        save: Callable[[SummaryJob], Awaitable[bool]] | None = None,
+        *,
+        permanent: bool = False,
+        allow_youtube_fallback: bool = False,
+    ) -> bool:
+        """Schedule another attempt or prepare a notice, then release and save the job.
+
+        Args:
+            job: Job whose generation failed.
+            exc: Error to record.
+            describe: Builds the notice from the updated job if no attempts remain.
+            save: Optional persistence callback. Defaults to the ownership-checked save.
+            permanent: Whether to stop without another attempt.
+            allow_youtube_fallback: Whether exhausted native attempts may switch to
+                audio.
+
+        Returns:
+            Whether the resulting state was saved while still owned.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the save fails.
+        """
+        if source_failure(
+            job,
+            exc,
+            self.config,
+            permanent=permanent,
+            allow_youtube_fallback=allow_youtube_fallback,
+        ):
+            self.prepare_failure(job, describe())
+        self.release(job)
+        return await (save or self.save_owned)(job)
+
+    @staticmethod
+    def mark_generated(job: SummaryJob) -> None:
+        """Mark generated output as ready to deliver in memory."""
+        job.generated_at = datetime.now(UTC)
+        job.status = JobStatus.READY_TO_DELIVER
+        job.last_error = None
 
     async def deliver[ChannelT](
         self,

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import product
@@ -25,6 +26,7 @@ from summary_fakes import (
 )
 from workers import make_worker_bot
 
+import vsummary.cogs.autosummary.autosummary as autosummary_module
 import vsummary.cogs.manualsummary.manualsummary as manualsummary_module
 import vsummary.util.summarizer as summarizer_util
 from vsummary.model.channel import (
@@ -34,6 +36,7 @@ from vsummary.model.video import Topic
 from vsummary.settings import RuntimeConfig
 from vsummary.util.summarizer import (
     NotebookLMSummaryService,
+    PermanentSummaryError,
 )
 from vsummary.util.video import VideoRef
 
@@ -336,7 +339,7 @@ async def test_auto_summary_waits_for_an_earlier_manual_detail_job(monkeypatch):
     async def blocked_detail(client, ref, topic_index, **kwargs):
         detail_started.set()
         await release_detail.wait()
-        return {"topic_name": "Introduction", "detail": "Details"}
+        return Topic(name="Introduction", detail="Details")
 
     bot = make_worker_bot()
     manual_detail = make_manual_summary(bot)
@@ -548,3 +551,108 @@ async def test_media_that_can_never_work_is_not_retried(monkeypatch, source, pro
     await cog._generate(job)
 
     assert_failed_once(job, retried=False)
+
+
+async def generate(cog, job, operation):
+    if operation == "automatic":
+        await cog._generate_for_job(job)
+    else:
+        await cog._generate(job)
+
+
+@pytest.mark.parametrize(
+    ("error", "operation", "permanent", "log"),
+    [
+        (RuntimeError("x"), "automatic", False, ("ERROR", "Unexpected summary error")),
+        (OSError("x"), "automatic", False, ("WARNING", "Transient summary source")),
+        # Automatic jobs treat unusable data as permanent; manual jobs retry it.
+        (ValueError("x"), "automatic", True, ("WARNING", "Permanent summary source")),
+        (KeyError("x"), "automatic", True, ("WARNING", "Permanent summary source")),
+        (
+            PermanentSummaryError("x"),
+            "automatic",
+            True,
+            ("WARNING", "Permanent summary source"),
+        ),
+        (RuntimeError("x"), "all", False, ("ERROR", "Manual summary failed: x")),
+        (OSError("x"), "all", False, ("ERROR", "Manual summary failed: x")),
+        (ValueError("x"), "all", False, ("ERROR", "Manual summary failed: x")),
+        (KeyError("x"), "all", False, ("ERROR", "Manual summary failed: 'x'")),
+        (PermanentSummaryError("x"), "all", True, ("ERROR", "Manual summary failed")),
+    ],
+)
+async def test_workers_classify_and_log_generation_errors(
+    caplog, error, operation, permanent, log
+):
+    client = FakeNotebookClient(answers=[error])
+    cog, job = make_worker_job(client, RuntimeConfig(), operation)
+
+    await generate(cog, job, operation)
+
+    assert_failed_once(job, retried=not permanent)
+    assert job.last_error == str(error)
+    assert job.claimed_by is None
+    records = [
+        r
+        for r in caplog.records
+        if r.name.startswith("vsummary.cogs") and r.levelno >= logging.WARNING
+    ]
+    assert [r.levelname for r in records] == [log[0]]
+    assert records[0].getMessage().startswith(log[1])
+    assert records[0].exc_info[1] is not None
+    if permanent:
+        assert "".join(job.delivery_chunks) == (
+            "**Video:** A stream\n**Channel:** Channel\n\n"
+            "Failed to generate a summary after 1 attempts; "
+            f"{error}"
+            if operation == "automatic"
+            else "Could not summarize the requested media: x"
+        )
+
+
+@pytest.mark.parametrize("operation", ["automatic", "all"])
+async def test_disabled_audio_fallback_stops_before_any_lookup(
+    monkeypatch, caplog, operation
+):
+    metadata = AsyncMock()
+    monkeypatch.setattr(manualsummary_module, "get_video_metadata", metadata)
+    client = FakeNotebookClient()
+    cog, job = make_worker_job(client, RuntimeConfig(), operation)
+    job.title = "A stream" if operation == "automatic" else None
+    job.youtube_audio_fallback, job.retry_count = True, 5
+
+    await generate(cog, job, operation)
+
+    assert job.status is JobStatus.READY_TO_DELIVER
+    assert job.failure_notice
+    assert job.retry_count == 5
+    assert job.last_error == "YouTube audio fallback is disabled."
+    assert job.claimed_by is None
+    text = "".join(job.delivery_chunks)
+    if operation == "automatic":
+        cog.holodex.get_video_topic.assert_not_awaited()
+        assert text.endswith(
+            "after 5 normal attempts; the yt-dlp audio fallback was disabled before "
+            "it could run."
+        )
+    else:
+        metadata.assert_not_awaited()
+        assert text == "YouTube audio fallback is disabled."
+    assert client.created == []
+    assert not [r for r in caplog.records if r.name.startswith("vsummary.cogs")]
+
+
+async def test_topic_policy_failure_does_not_start_the_audio_fallback(monkeypatch):
+    config = RuntimeConfig(source_retry_limit=1, youtube_yt_dlp_fallback_enabled=True)
+    cog, job = make_worker_job(FakeNotebookClient(), config, "automatic")
+    cog.holodex.get_video_topic.return_value = "shorts"
+    monkeypatch.setattr(
+        autosummary_module,
+        "policy_ignores_video",
+        AsyncMock(side_effect=RuntimeError("MongoDB offline")),
+    )
+
+    await cog._generate_for_job(job)
+
+    assert_failed_once(job, retried=False)
+    assert not job.youtube_audio_fallback

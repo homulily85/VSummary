@@ -104,6 +104,7 @@ src/vsummary/
 ├── services/
 │   ├── notebook_quota.py # quota checks and deferral
 │   ├── result_cards.py   # result embeds and threads
+│   ├── summary_generation.py # generation steps shared by both workers
 │   ├── summary_jobs.py   # job leases, ownership, and resumable delivery
 │   └── summary_retry.py  # retry state after generation or delivery failures
 └── util/
@@ -176,6 +177,9 @@ Notes for agents:
 - `util/youtube.py` is YouTube-only. Use `util/video.py` for the
   source-agnostic `VideoRef` boundary and `util/summarizer.py` for NotebookLM
   work. Keep both free of Discord dependencies so they remain unit-testable.
+- Both workers generate through `services/summary_generation.py`, which owns the
+  per-video lock, malformed-output retry, YouTube audio fallback, and error
+  classification. Each worker's `_fail` only logs and words the notice.
 - Add tests to the file that covers the same feature. Build workers with
   `make_auto_worker()` or `make_manual_worker()` from `tests/workers.py`, never with
   `__new__`, so constructor changes reach every test.
