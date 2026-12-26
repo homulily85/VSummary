@@ -141,9 +141,10 @@ class Summarizer(commands.Cog):
         interaction: discord.Interaction,
         video_url_or_id: str,
     ):
-        """Queue a topic-list request and acknowledge it in the request channel.
+        """Queue a topic-list request and acknowledge it privately.
 
-        Report handled source errors in the interaction follow-up.
+        Report handled source errors in the private follow-up. The worker posts the
+        topics publicly in the request channel.
 
         Args:
             interaction: Discord request carrying the channel and requester IDs.
@@ -154,7 +155,7 @@ class Summarizer(commands.Cog):
             discord.InteractionResponded: If the interaction was already answered.
             pymongo.errors.PyMongoError: If the job cannot be saved.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
 
         try:
             ref = await _resolve_manual_source(video_url_or_id)
@@ -169,13 +170,16 @@ class Summarizer(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"{source_label} topics are queued and will be posted here.",
+                ephemeral=True,
             )
         except (
             UnsupportedVideoSource,
             XSpaceResolutionError,
             GenericMediaError,
         ) as exc:
-            await send_limited(self.bot, interaction.followup.send, str(exc))
+            await send_limited(
+                self.bot, interaction.followup.send, str(exc), ephemeral=True
+            )
 
     @app_commands.command(
         name="detail", description="Get details about a specific topic in the video."
@@ -193,7 +197,8 @@ class Summarizer(commands.Cog):
         """Queue a single-topic explanation or all topic details.
 
         Convert a supplied one-based index before enqueuing. Report handled source
-        errors in the interaction follow-up.
+        errors in the private follow-up. The worker posts the details publicly in the
+        request channel.
 
         Args:
             interaction: Discord request carrying the channel and requester IDs.
@@ -207,7 +212,7 @@ class Summarizer(commands.Cog):
             pydantic.ValidationError: If the converted topic index fails job validation.
             pymongo.errors.PyMongoError: If the job cannot be saved.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
 
         try:
             ref = await _resolve_manual_source(video_url_or_id)
@@ -228,13 +233,16 @@ class Summarizer(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"{source_label} summary is queued and will be posted here.",
+                ephemeral=True,
             )
         except (
             UnsupportedVideoSource,
             XSpaceResolutionError,
             GenericMediaError,
         ) as exc:
-            await send_limited(self.bot, interaction.followup.send, str(exc))
+            await send_limited(
+                self.bot, interaction.followup.send, str(exc), ephemeral=True
+            )
 
     @app_commands.command(
         name="deletecache",
@@ -291,13 +299,14 @@ class Summarizer(commands.Cog):
     @app_commands.describe(job_id="The job ID shown in /queue.")
     async def canceljob(self, interaction: discord.Interaction, job_id: str):
         """Cancel one queued, generating, or ready-to-deliver summary job."""
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         job_id = job_id.strip()
         if not ObjectId.is_valid(job_id):
             await send_limited(
                 self.bot,
                 interaction.followup.send,
                 "Enter a job ID shown by /queue.",
+                ephemeral=True,
             )
             return
 
@@ -326,7 +335,7 @@ class Summarizer(commands.Cog):
                 if result.matched_count
                 else "That job is no longer pending."
             )
-        await send_limited(self.bot, interaction.followup.send, message)
+        await send_limited(self.bot, interaction.followup.send, message, ephemeral=True)
 
     @app_commands.command(name="queue", description="List videos awaiting a summary.")
     async def queue(self, interaction: discord.Interaction):
@@ -345,12 +354,15 @@ class Summarizer(commands.Cog):
             pymongo.errors.PyMongoError: If MongoDB cannot read the queue.
             UnsupportedVideoSource: If a stored job cannot be turned into a media URL.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         query = {"status": {"$in": _ACTIVE_JOB_STATUSES}}
         jobs = await SummaryJob.find(query).to_list()
         if not jobs:
             await send_limited(
-                self.bot, interaction.followup.send, "The queue is empty."
+                self.bot,
+                interaction.followup.send,
+                "The queue is empty.",
+                ephemeral=True,
             )
             return
 
@@ -370,7 +382,9 @@ class Summarizer(commands.Cog):
             )
 
         for chunk in split_message("\n".join(lines)):
-            await send_limited(self.bot, interaction.followup.send, chunk)
+            await send_limited(
+                self.bot, interaction.followup.send, chunk, ephemeral=True
+            )
 
 
 async def setup(bot):

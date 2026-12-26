@@ -852,7 +852,7 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If the subscription cannot be read or saved,
                 except for handled duplicate inserts.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         try:
             channel = await self.holodex.fetch_channel(channel_id)
         except ChannelNotFoundError:
@@ -860,6 +860,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel '{channel_id}' was not found on Holodex.",
+                ephemeral=True,
             )
             return
         except (TransientHolodexError, PermanentHolodexError) as exc:
@@ -879,6 +880,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"An error occurred while fetching channel '{channel_id}' from Holodex.",
+                ephemeral=True,
             )
             return
 
@@ -890,6 +892,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel **{channel.name}** (`{channel_id}`) is already being followed.",
+                ephemeral=True,
             )
             return
         try:
@@ -903,12 +906,14 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel **{channel.name}** (`{channel_id}`) is already being followed.",
+                ephemeral=True,
             )
             return
         await send_limited(
             self.bot,
             interaction.followup.send,
             f"Added channel **{channel.name}** (`{channel_id}`) for automatic summaries.",
+            ephemeral=True,
         )
 
     @app_commands.command(
@@ -932,7 +937,7 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If MongoDB cannot read or delete the
                 subscription or jobs.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         result = await FollowedChannel.find_one(
             FollowedChannel.channel_id == channel_id
         )
@@ -941,6 +946,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel '{channel_id}' is not being followed.",
+                ephemeral=True,
             )
             return
         await result.delete()
@@ -957,6 +963,7 @@ class Autosummary(commands.Cog):
             self.bot,
             interaction.followup.send,
             f"Removed channel '{channel_id}' and its pending videos.",
+            ephemeral=True,
         )
 
     @app_commands.command(
@@ -974,18 +981,21 @@ class Autosummary(commands.Cog):
             discord.InteractionResponded: If the interaction was already answered.
             pymongo.errors.PyMongoError: If the subscription list cannot be loaded.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         channels = await FollowedChannel.find().to_list()
         if not channels:
             await send_limited(
                 self.bot,
                 interaction.followup.send,
                 "No channels are currently followed for automatic summaries.",
+                ephemeral=True,
             )
             return
         lines = [f"**{channel.name}** (`{channel.channel_id}`)" for channel in channels]
         for chunk in split_message("Followed channels:\n" + "\n".join(lines)):
-            await send_limited(self.bot, interaction.followup.send, chunk)
+            await send_limited(
+                self.bot, interaction.followup.send, chunk, ephemeral=True
+            )
 
 
 async def setup(bot):

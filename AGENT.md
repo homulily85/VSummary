@@ -307,6 +307,10 @@ Key points an agent should know before touching `util/summarizer.py`:
   `/addchannel`, `/removechannel`, and `/listchannels`. Python method and
   model names may be made more descriptive without changing those command
   names.
+- Every slash-command reply must be ephemeral: pass `ephemeral=True` to both
+  `defer()` and each follow-up or `send_message()` call, including error replies.
+  Only the `/topics` and `/detail` job output, which the `ManualSummary` worker
+  sends to the channel, is public.
 - `Autosummary` claims due jobs atomically before processing them. Keep
   generation and Discord delivery as separate retryable phases, and preserve
   the persisted summary payload across delivery failures.

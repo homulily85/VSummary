@@ -1,5 +1,10 @@
 # Slash command reference
 
+Command replies are visible only to the user who ran the command. For `/topics`
+and `/detail`, this covers the queued confirmation and immediate errors; the
+finished results, and notices for jobs that fail later, are posted publicly in the
+channel.
+
 ## Manual summaries
 
 | Command | Parameters | Description |
@@ -10,7 +15,7 @@
 | `/queue` | None | Lists active auto-summary and manual-summary jobs with their IDs. |
 | `/canceljob` | `job_id` (required) | Cancels an auto or manual job that is queued, generating, or ready to deliver. Copy its ID from `/queue`. |
 | `/version` | None | Displays the running bot's version. |
-| `/quota` | None | Shows the active NotebookLM account's 5h and 7d quota usage, remaining percentages, and reset times in the channel. |
+| `/quota` | None | Shows the active NotebookLM account's 5h and 7d quota usage, remaining percentages, and reset times. |
 
 ### Supported video inputs
 
