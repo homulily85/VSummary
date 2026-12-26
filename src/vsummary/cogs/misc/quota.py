@@ -6,10 +6,10 @@ import logging
 import discord
 from discord import app_commands
 from discord.ext import commands
-from notebooklm import NotebookLMError
 from notebooklm.types import UsageWindowKind
 
 from vsummary.bot import Bot
+from vsummary.services.notebook_quota import NOTEBOOK_ERRORS
 from vsummary.util.discord import send_limited
 
 logger = logging.getLogger(__name__)
@@ -35,7 +35,7 @@ class Quota(commands.Cog):
         try:
             async with asyncio.timeout(60):
                 usage = await self.bot.notebook_client.settings.get_usage()
-        except (NotebookLMError, TimeoutError) as exc:
+        except (*NOTEBOOK_ERRORS, TimeoutError) as exc:
             logger.warning("Could not read NotebookLM quota (%s).", type(exc).__name__)
             await send_limited(
                 self.bot,

@@ -136,6 +136,10 @@ Use a separate, throwaway Google account for NotebookLM rather than your
 personal or primary account. Treat the account and its session data as dedicated
 to this bot, and follow the upstream guide for any future authentication changes.
 
+If the login stops working while the bot runs, summaries pause and the bot logs an error.
+Set `logging.discord_channel_id` to receive it in Discord. Run `notebooklm login` again,
+or replace `master_token.json` when using Docker. Summaries then resume without a restart.
+
 ### 6. Start the bot
 
 ```bash

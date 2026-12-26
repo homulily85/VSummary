@@ -9,7 +9,7 @@ from vsummary.model.channel import (
     JobStatus,
     SummaryJob,
 )
-from vsummary.services.notebook_quota import NotebookQuotaExceeded
+from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.services.result_cards import (
     format_detail_chunks,
     resolve_detail_destination,
@@ -322,7 +322,7 @@ class AutoSummaryWorker:
         Raises:
             pymongo.errors.PyMongoError: If the save fails.
         """
-        if not isinstance(exc, (NotebookQuotaExceeded, AudioFallbackDisabledError)):
+        if not isinstance(exc, (GenerationDeferred, AudioFallbackDisabledError)):
             if isinstance(exc, PermanentSummaryError):
                 level, text = logging.WARNING, "Permanent summary source failure for %s"
             elif isinstance(exc, TransientSummaryError):

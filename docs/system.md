@@ -176,6 +176,12 @@ retries (one by default) while the job remains
 claimed; only a subsequent failure enters the durable retry queue and consumes
 one source retry. Permanent source failures bypass the source retry queue.
 
+If NotebookLM rejects the login, generation pauses without using retries. The bot logs
+one error, checks the login again when a job is due at least five minutes later, and
+resumes by itself. It loads a replaced login from disk, so it does not need a restart.
+Saved results are still posted during the pause. Manual jobs resume within about five
+minutes and automatic jobs at the next poll after that.
+
 Failed Twitch and X Space audio downloads are retried. Failed downloads from other
 sites are permanent, so the user hears at once. Media that can never work, such as a
 live stream or a file over the upload limit, is permanent for every source.

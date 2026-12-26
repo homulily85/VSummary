@@ -40,6 +40,7 @@ class FakeNotebookClient:
         self.settings = SimpleNamespace(
             get_usage=AsyncMock(return_value=SimpleNamespace(enabled=False))
         )
+        self.refresh_auth = AsyncMock()
         self.answers = list(answers or [])
         self.source_error = source_error
         self.created = []

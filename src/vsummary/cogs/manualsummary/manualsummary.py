@@ -14,6 +14,7 @@ from vsummary.model.channel import (
     SummaryJob,
 )
 from vsummary.model.video import Topic
+from vsummary.services.notebook_login import NotebookLoginExpired
 from vsummary.services.result_cards import (
     escape_display_text,
     format_detail_chunks,
@@ -444,7 +445,8 @@ class ManualSummary(commands.Cog):
         Raises:
             pymongo.errors.PyMongoError: If the save fails.
         """
-        if isinstance(exc, AudioFallbackDisabledError):
+        # The expired login has already been reported once for all jobs.
+        if isinstance(exc, (AudioFallbackDisabledError, NotebookLoginExpired)):
             notice = str(exc)
         else:
             notice = f"Could not summarize the requested media: {str(exc)[:1500]}"

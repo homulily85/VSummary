@@ -105,6 +105,7 @@ src/vsummary/
 │   ├── video.py          # Topic and VideoSummary documents
 │   └── channel.py        # FollowedChannel, SummaryJob, and topic policy documents
 ├── services/
+│   ├── notebook_login.py # login checks, pause, and operator alert
 │   ├── notebook_quota.py # quota checks and deferral
 │   ├── result_cards.py   # result embeds and threads
 │   ├── summary_generation.py # generation steps shared by both workers

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from notebooklm import NotebookLMError
 from notebooklm.types import (
@@ -85,12 +86,22 @@ async def test_quota_handles_unavailable_snapshots(status, message):
     assert await invoke_quota(AsyncMock(return_value=UsageSummary(status))) == message
 
 
-async def test_quota_handles_sdk_errors_without_exposing_details(caplog):
-    error = NotebookLMError("private error details")
+@pytest.mark.parametrize(
+    "error",
+    [
+        NotebookLMError("private error details"),
+        httpx.HTTPStatusError(
+            "private error details",
+            request=httpx.Request("POST", "https://notebook.google.com"),
+            response=httpx.Response(401),
+        ),
+    ],
+)
+async def test_quota_handles_sdk_errors_without_exposing_details(caplog, error):
     result = await invoke_quota(AsyncMock(side_effect=error))
 
     assert result == "NotebookLM quota is temporarily unavailable. Please try again."
-    assert "NotebookLMError" in caplog.text
+    assert type(error).__name__ in caplog.text
     assert "private error details" not in caplog.text
 
 

@@ -42,7 +42,8 @@ def usage(five=0, weekly=0, *, past=False):
 
 def client_for(snapshot):
     return SimpleNamespace(
-        settings=SimpleNamespace(get_usage=AsyncMock(return_value=snapshot))
+        settings=SimpleNamespace(get_usage=AsyncMock(return_value=snapshot)),
+        refresh_auth=AsyncMock(),
     )
 
 

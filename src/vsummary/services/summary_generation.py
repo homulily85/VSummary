@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from vsummary.model.channel import SummaryJob
-from vsummary.services.notebook_quota import NotebookQuotaExceeded
+from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.services.summary_retry import AudioFallbackDisabledError
 from vsummary.settings import RuntimeConfig
 from vsummary.util.audio import MediaUnavailableError
@@ -76,7 +76,7 @@ async def generate_for_job[ResultT](
             return await retry_invalid_summary_response(
                 lambda: build(ref), retries=config.invalid_summary_retries
             )
-    except NotebookQuotaExceeded as exc:
+    except GenerationDeferred as exc:
         await fail(job, exc)
     except (MediaUnavailableError, PermanentSummaryError) as exc:
         await fail(job, exc, permanent=True)
