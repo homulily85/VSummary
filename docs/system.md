@@ -168,6 +168,10 @@ due longest runs next. The manual worker skips requests for a video that is in u
 example by an automatic summary, and checks them again every ten seconds. The automatic
 worker waits for a busy video instead, because its next poll can be 30 minutes away.
 
+Each automatic poll starts the automatic worker after checking Holodex, unless the worker
+is still running. A slow summary therefore does not delay later Holodex checks, and a
+running worker also picks up the jobs they queue.
+
 A failed poll, for example while MongoDB is unavailable, is logged and tried again at
 the next one: 10 seconds later for manual jobs and 30 minutes later for automatic
 jobs. A saved job that cannot be read is logged and skipped, so other jobs still run.

@@ -1,4 +1,4 @@
-"""Automatic summary polling loop and extension setup."""
+"""Automatic summary loops and extension setup."""
 
 import logging
 from datetime import timedelta
@@ -20,7 +20,10 @@ logger = logging.getLogger(__name__)
 
 
 class Autosummary(commands.Cog):
-    """Regularly queue new streams, then advance due automatic jobs."""
+    """Regularly queue new streams and advance due automatic jobs.
+
+    Jobs run one at a time in their own loop, so a slow one does not delay polling.
+    """
 
     def __init__(self, bot: "Bot", *, start_polling: bool = True):
         """Create the poller and worker, and optionally start polling.
@@ -40,13 +43,18 @@ class Autosummary(commands.Cog):
             self.poll_loop.start()
 
     def cog_unload(self):
-        """Cancel polling when Discord unloads the automatic summary cog."""
+        """Cancel both loops when Discord unloads the automatic summary cog."""
+        self._cancel_loops()
+
+    def _cancel_loops(self):
+        """Cancel polling first, so it cannot start the worker again."""
         self.poll_loop.cancel()
+        self.worker_loop.cancel()
 
     async def close(self):
-        """Stop polling at shutdown and release the running job for the next start."""
+        """Stop both loops at shutdown and release the running job for the next start."""
         # Cancel first, so the worker cannot claim or save anything after the release.
-        self.poll_loop.cancel()
+        self._cancel_loops()
         await self.worker.jobs.release_claims()
 
     async def cog_load(self):
@@ -59,9 +67,10 @@ class Autosummary(commands.Cog):
 
     @tasks.loop(minutes=POLL_INTERVAL / timedelta(minutes=1))
     async def poll_loop(self):
-        """Scan followed channels, then advance due automatic jobs.
+        """Scan followed channels, then start the worker unless it is still running.
 
-        Log a failure in either step and still run the other.
+        A running worker claims the new jobs itself. Log a failed scan and still start
+        the worker.
         """
         # discord.py ends a loop for good when most errors escape it.
         try:
@@ -70,6 +79,12 @@ class Autosummary(commands.Cog):
             logger.exception(
                 "Could not check followed channels; trying again at the next poll"
             )
+        if not self.worker_loop.is_running():
+            self.worker_loop.start()
+
+    @tasks.loop(count=1)
+    async def worker_loop(self):
+        """Advance due automatic jobs until none is left, logging any failure."""
         try:
             await self.worker.process_due_videos()
         except Exception:

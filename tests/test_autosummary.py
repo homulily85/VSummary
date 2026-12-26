@@ -604,8 +604,55 @@ async def test_poll_queues_new_videos_before_processing_due_jobs():
     cog.worker.process_due_videos = AsyncMock(side_effect=lambda: calls.append("run"))
 
     await cog.poll_loop.coro(cog)
+    await cog.worker_loop.get_task()
 
     assert calls == ["check", "run"]
+
+
+@pytest.mark.asyncio
+async def test_slow_summary_does_not_delay_holodex_checks():
+    checked = asyncio.Event()
+    finish_job = asyncio.Event()
+    checks = runs = running = 0
+    cog = Autosummary(
+        make_worker_bot(wait_until_ready=AsyncMock()), start_polling=False
+    )
+
+    async def check():
+        nonlocal checks
+        checks += 1
+        if checks % 3 == 0:
+            checked.set()
+
+    async def process():
+        nonlocal runs, running
+        runs += 1
+        running += 1
+        assert running == 1
+        await finish_job.wait()
+        running -= 1
+
+    cog.poller.check_new_videos = check
+    cog.worker.process_due_videos = process
+    cog.poll_loop.change_interval(seconds=0)
+    cog.poll_loop.start()
+    try:
+        await asyncio.wait_for(checked.wait(), 1)
+        assert runs == 1
+
+        # Later checks start the worker again once it has finished.
+        finish_job.set()
+        checked.clear()
+        await asyncio.wait_for(checked.wait(), 1)
+        await asyncio.wait_for(checked.wait(), 1)
+        assert runs > 1
+    finally:
+        cog.cog_unload()
+    await asyncio.gather(
+        cog.poll_loop.get_task(), cog.worker_loop.get_task(), return_exceptions=True
+    )
+    assert not cog.poll_loop.is_running()
+    assert not cog.worker_loop.is_running()
 
 
 @pytest.mark.asyncio
@@ -729,7 +776,7 @@ async def test_poll_loop_survives_errors_in_either_step(caplog, error):
         await asyncio.wait_for(polled_again.wait(), 1)
         assert cog.poll_loop.is_running()
     finally:
-        cog.poll_loop.cancel()
+        cog.cog_unload()
 
     messages = [record.getMessage() for record in caplog.records]
     assert (

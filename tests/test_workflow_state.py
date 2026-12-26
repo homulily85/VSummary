@@ -841,18 +841,20 @@ async def test_shutdown_stops_the_running_job_before_releasing_it(monkeypatch, k
         cog = Autosummary(bot, start_polling=False)
         cog.poller.check_new_videos = AsyncMock()
         cog.worker.process_due_videos = work
-        loop = cog.poll_loop
+        loop = cog.worker_loop
+        start = cog.poll_loop.start
     else:
         cog = ManualSummary(bot, start_worker=False)
         cog.process_due_jobs = work
         loop = cog.worker_loop
+        start = loop.start
     released = []
 
     async def release(jobs):
         released.append((jobs.job_type, jobs.worker_id, loop.get_task().cancelling()))
 
     monkeypatch.setattr(SummaryJobService, "release_claims", release)
-    loop.start()
+    start()
     await asyncio.wait_for(started.wait(), 1)
 
     await cog.close()

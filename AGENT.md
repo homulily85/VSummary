@@ -97,7 +97,7 @@ src/vsummary/
 │   ├── manualsummary/
 │   │   └── manualsummary.py # worker for queued /topics and /detail jobs
 │   └── autosummary/
-│       ├── autosummary.py # polling loop and extension setup
+│       ├── autosummary.py # polling and worker loops, extension setup
 │       ├── commands.py  # channel and ignored-topic commands
 │       ├── polling.py   # finds new streams and queues their jobs
 │       └── worker.py    # generates and delivers automatic jobs
