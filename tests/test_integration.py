@@ -98,8 +98,8 @@ class FakeChannelTarget:
     def __init__(self):
         self.messages = []
 
-    async def send(self, content):
-        self.messages.append(content)
+    async def send(self, content, *, embed=None, **_kwargs):
+        self.messages.append(embed.description if embed else content)
 
 
 class FakeNotebookClient:
@@ -206,7 +206,10 @@ class FakeSummaryJob:
         self.status = status
         self.job_type = job_type
         self.summary_details = []
+        self.source_url = None
         self.delivery_chunks = []
+        self.detail_headings = []
+        self.thread_starter_id = None
         self.delivery_chunk_index = 0
         self.delivery_retry_count = 0
         self.claimed_by = "worker"
@@ -897,7 +900,8 @@ async def test_current_language_applies_to_generation_but_not_saved_delivery(aut
     assert job.delivery_chunks == saved_chunks
     assert len(client.prompts) == 2
     assert "日本語の詳細" in "".join(
-        call.args[0] for call in target.send.await_args_list
+        call.args[0] or call.kwargs["embed"].description
+        for call in target.send.await_args_list
     )
     assert english.topics == [Topic(name="Concert", detail="English details")]
 
@@ -1604,9 +1608,12 @@ async def test_topics_command_queues_youtube_topics_without_a_picker():
 
     await Summarizer.topics.callback(cog, interaction, VIDEO_ID)
 
-    assert interaction.response.deferred == [{"thinking": True}]
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
-        ("YouTube video topics are queued and will be posted here.", {}),
+        (
+            "YouTube video topics are queued and will be posted here.",
+            {"ephemeral": True},
+        ),
     ]
     manual_summary.enqueue.assert_awaited_once_with(
         ref=VIDEO_REF,
@@ -1632,9 +1639,9 @@ async def test_topics_command_reports_invalid_video_input():
 
     await Summarizer.topics.callback(cog, interaction, "not-a-url")
 
-    assert interaction.response.deferred == [{"thinking": True}]
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
-        ("'not-a-url' is not a supported video source.", {})
+        ("'not-a-url' is not a supported video source.", {"ephemeral": True})
     ]
 
 
@@ -1649,7 +1656,7 @@ async def test_topics_command_queues_generic_media_url():
     await Summarizer.topics.callback(cog, interaction, "https://vimeo.com/123")
 
     assert interaction.followup.messages == [
-        ("Media topics are queued and will be posted here.", {})
+        ("Media topics are queued and will be posted here.", {"ephemeral": True})
     ]
     assert manual_summary.enqueue.await_args.kwargs[
         "ref"
@@ -1672,7 +1679,9 @@ async def test_detail_reports_generic_media_preflight_failure():
 
     await Summarizer.detail.callback(cog, interaction, "https://vimeo.com/123", 1)
 
-    assert interaction.followup.messages == [("Could not resolve the media host.", {})]
+    assert interaction.followup.messages == [
+        ("Could not resolve the media host.", {"ephemeral": True})
+    ]
 
 
 @pytest.mark.asyncio
@@ -1731,8 +1740,9 @@ async def test_topics_command_resolves_an_archived_x_space_before_enqueueing(
     await Summarizer.topics.callback(cog, interaction, value)
 
     resolver.assert_awaited_once_with(summarizer_module.parse_x_space_input(value))
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
-        ("X Space topics are queued and will be posted here.", {}),
+        ("X Space topics are queued and will be posted here.", {"ephemeral": True}),
     ]
     manual_summary.enqueue.assert_awaited_once_with(
         ref=x_space_ref,
@@ -1772,8 +1782,9 @@ async def test_detail_command_reports_unarchived_x_space_without_queueing(monkey
         cog, interaction, "https://x.com/i/spaces/1OwxWwQOPlNxQ", None
     )
 
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
-        ("This X Space has ended but has not been archived yet.", {}),
+        ("This X Space has ended but has not been archived yet.", {"ephemeral": True}),
     ]
     manual_summary.enqueue.assert_not_awaited()
 
@@ -1789,7 +1800,7 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
             cls.query = query
             return SimpleNamespace(to_list=AsyncMock(return_value=cls.jobs))
 
-    auto_jobs = type("AutoQueue", (QueueModel,), {})
+    auto_jobs = type("AutoQueue", (QueueModel,), {"ephemeral": True})
     auto_jobs.jobs = [
         SimpleNamespace(
             video_id="dQw4w9WgXcQ",
@@ -1799,7 +1810,7 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
             next_attempt_at=datetime(2026, 9, 19, 12, tzinfo=UTC),
         )
     ]
-    manual_jobs = type("ManualQueue", (QueueModel,), {})
+    manual_jobs = type("ManualQueue", (QueueModel,), {"ephemeral": True})
     manual_jobs.jobs = [
         SimpleNamespace(
             source="twitch",
@@ -1846,7 +1857,7 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
         interaction,
     )
 
-    assert interaction.response.deferred == [{"thinking": True}]
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
         (
             (
@@ -1860,7 +1871,7 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
                 "4. **Auto:** Auto video — <https://www.youtube.com/watch?v=dQw4w9WgXcQ> "
                 "— **Queued** — <t:1789819200:S> — ID `000000000000000000000001`"
             ),
-            {},
+            {"ephemeral": True},
         )
     ]
     assert auto_jobs.query == {
@@ -1917,13 +1928,17 @@ async def test_canceljob_cancels_one_pending_job(monkeypatch, job_type, status):
     assert job["status"] == "cancelled"
     assert job["claimed_by"] is None
     assert other_job["status"] == status.value
-    assert interaction.response.deferred == [{"thinking": True}]
-    assert interaction.followup.messages == [(f"Cancelled job `{job_id}`.", {})]
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
+    assert interaction.followup.messages == [
+        (f"Cancelled job `{job_id}`.", {"ephemeral": True})
+    ]
 
     retry = FakeInteraction()
     await Summarizer.canceljob.callback(cog, retry, str(job_id))
 
-    assert retry.followup.messages == [("That job is no longer pending.", {})]
+    assert retry.followup.messages == [
+        ("That job is no longer pending.", {"ephemeral": True})
+    ]
 
 
 async def test_canceljob_rejects_invalid_id_before_touching_mongodb(monkeypatch):
@@ -1935,7 +1950,9 @@ async def test_canceljob_rejects_invalid_id_before_touching_mongodb(monkeypatch)
     await Summarizer.canceljob.callback(cog, interaction, "1")
 
     get_collection.assert_not_called()
-    assert interaction.followup.messages == [("Enter a job ID shown by /queue.", {})]
+    assert interaction.followup.messages == [
+        ("Enter a job ID shown by /queue.", {"ephemeral": True})
+    ]
 
 
 @pytest.mark.parametrize("status", [None, "delivering", "completed", "failed"])
@@ -1953,7 +1970,9 @@ async def test_canceljob_rejects_missing_or_non_cancellable_job(monkeypatch, sta
     await Summarizer.canceljob.callback(cog, interaction, str(job_id))
 
     collection.update_one.assert_awaited_once()
-    assert interaction.followup.messages == [("That job is no longer pending.", {})]
+    assert interaction.followup.messages == [
+        ("That job is no longer pending.", {"ephemeral": True})
+    ]
 
 
 async def test_canceljob_reports_unconfirmed_result_after_database_error(
@@ -1968,7 +1987,10 @@ async def test_canceljob_reports_unconfirmed_result_after_database_error(
     await Summarizer.canceljob.callback(cog, interaction, str(job_id))
 
     assert interaction.followup.messages == [
-        ("Could not confirm whether the job was cancelled. Check /queue.", {}),
+        (
+            "Could not confirm whether the job was cancelled. Check /queue.",
+            {"ephemeral": True},
+        ),
     ]
     assert str(job_id) in caplog.text
 
@@ -2048,7 +2070,10 @@ async def test_detail_command_queues_youtube_summary_for_durable_delivery():
     await Summarizer.detail.callback(cog, all_interaction, VIDEO_ID, None)
 
     assert all_interaction.followup.messages == [
-        ("YouTube video summary is queued and will be posted here.", {}),
+        (
+            "YouTube video summary is queued and will be posted here.",
+            {"ephemeral": True},
+        ),
     ]
     manual_summary.enqueue.assert_awaited_once_with(
         ref=VIDEO_REF,
@@ -2063,7 +2088,10 @@ async def test_detail_command_queues_youtube_summary_for_durable_delivery():
     await Summarizer.detail.callback(cog, one_interaction, VIDEO_ID, 2)
 
     assert one_interaction.followup.messages == [
-        ("YouTube video summary is queued and will be posted here.", {}),
+        (
+            "YouTube video summary is queued and will be posted here.",
+            {"ephemeral": True},
+        ),
     ]
     assert manual_summary.enqueue.await_args_list[-1].kwargs == {
         "ref": VIDEO_REF,
@@ -2094,7 +2122,7 @@ async def test_detail_command_reports_unsupported_source_without_queueing():
     await Summarizer.detail.callback(cog, interaction, "not-a-url", 1)
 
     assert interaction.followup.messages == [
-        ("'not-a-url' is not a supported video source.", {}),
+        ("'not-a-url' is not a supported video source.", {"ephemeral": True}),
     ]
     manual_summary.enqueue.assert_not_awaited()
 
@@ -2187,12 +2215,9 @@ async def test_manual_detail_waits_for_auto_summary_and_reuses_cached_details(
     await detail_task
 
     assert job.status is JobStatus.READY_TO_DELIVER
-    assert job.delivery_chunks == [
-        (
-            "**Video:** A stream\n**Channel:** Test Channel\n\n"
-            "**Introduction**\nThe speaker introduces the subject."
-        )
-    ]
+    assert (job.title, job.channel_name) == ("A stream", "Test Channel")
+    assert job.detail_headings[0].topic_name == "Introduction"
+    assert job.delivery_chunks == ["The speaker introduces the subject."]
     assert len(client.created) == 1
     assert len(client.prompts) == 3
 
@@ -2342,6 +2367,7 @@ async def test_version_command_reports_installed_package_version(monkeypatch):
 
     installed_version.assert_called_once_with("vsummary")
     assert interaction.response.sent == "VSummary v2.3.4"
+    assert interaction.response.sent_kwargs == {"ephemeral": True}
 
 
 @pytest.mark.asyncio
@@ -2358,9 +2384,13 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
     FakeFollowedChannel.find_one_result = None
 
     await Autosummary.addchannel.callback(cog, interaction, "UC123")
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
 
     assert interaction.followup.messages == [
-        ("Added channel **Test Channel** (`UC123`) for automatic summaries.", {})
+        (
+            "Added channel **Test Channel** (`UC123`) for automatic summaries.",
+            {"ephemeral": True},
+        )
     ]
     assert [
         (record.channel_id, record.name) for record in FakeFollowedChannel.records
@@ -2370,27 +2400,42 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
     FakeFollowedChannel.find_one_result = FakeFollowedChannel("UC123", "Test Channel")
 
     await Autosummary.addchannel.callback(cog, duplicate_interaction, "UC123")
+    assert duplicate_interaction.response.deferred == [
+        {"thinking": True, "ephemeral": True}
+    ]
 
     assert duplicate_interaction.followup.messages == [
-        ("Channel **Test Channel** (`UC123`) is already being followed.", {})
+        (
+            "Channel **Test Channel** (`UC123`) is already being followed.",
+            {"ephemeral": True},
+        )
     ]
 
     not_found_interaction = FakeInteraction()
     cog.holodex.fetch_channel = AsyncMock(side_effect=ChannelNotFoundError())
 
     await Autosummary.addchannel.callback(cog, not_found_interaction, "missing")
+    assert not_found_interaction.response.deferred == [
+        {"thinking": True, "ephemeral": True}
+    ]
 
     assert not_found_interaction.followup.messages == [
-        ("Channel 'missing' was not found on Holodex.", {})
+        ("Channel 'missing' was not found on Holodex.", {"ephemeral": True})
     ]
 
     error_interaction = FakeInteraction()
     cog.holodex.fetch_channel = AsyncMock(side_effect=error_type("lookup failed"))
 
     await Autosummary.addchannel.callback(cog, error_interaction, "broken")
+    assert error_interaction.response.deferred == [
+        {"thinking": True, "ephemeral": True}
+    ]
 
     assert error_interaction.followup.messages == [
-        ("An error occurred while fetching channel 'broken' from Holodex.", {})
+        (
+            "An error occurred while fetching channel 'broken' from Holodex.",
+            {"ephemeral": True},
+        )
     ]
 
     assert "Error fetching channel broken: lookup failed" in caplog.messages
@@ -2405,6 +2450,7 @@ async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_mis
     interaction = FakeInteraction()
 
     await Autosummary.removechannel.callback(cog, interaction, "UC123")
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
 
     assert followed.deleted is True
     assert FakeSummaryJob.deleted_queries == [
@@ -2415,16 +2461,19 @@ async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_mis
         }
     ]
     assert interaction.followup.messages == [
-        ("Removed channel 'UC123' and its pending videos.", {})
+        ("Removed channel 'UC123' and its pending videos.", {"ephemeral": True})
     ]
 
     missing_interaction = FakeInteraction()
     FakeFollowedChannel.find_one_result = None
 
     await Autosummary.removechannel.callback(cog, missing_interaction, "missing")
+    assert missing_interaction.response.deferred == [
+        {"thinking": True, "ephemeral": True}
+    ]
 
     assert missing_interaction.followup.messages == [
-        ("Channel 'missing' is not being followed.", {})
+        ("Channel 'missing' is not being followed.", {"ephemeral": True})
     ]
 
 
@@ -2434,9 +2483,15 @@ async def test_autosummary_list_channels_handles_empty_and_populated_storage():
     empty_interaction = FakeInteraction()
 
     await Autosummary.listchannels.callback(cog, empty_interaction)
+    assert empty_interaction.response.deferred == [
+        {"thinking": True, "ephemeral": True}
+    ]
 
     assert empty_interaction.followup.messages == [
-        ("No channels are currently followed for automatic summaries.", {})
+        (
+            "No channels are currently followed for automatic summaries.",
+            {"ephemeral": True},
+        )
     ]
 
     FakeFollowedChannel.records = [
@@ -2446,9 +2501,15 @@ async def test_autosummary_list_channels_handles_empty_and_populated_storage():
     populated_interaction = FakeInteraction()
 
     await Autosummary.listchannels.callback(cog, populated_interaction)
+    assert populated_interaction.response.deferred == [
+        {"thinking": True, "ephemeral": True}
+    ]
 
     assert populated_interaction.followup.messages == [
-        ("Followed channels:\n**First** (`UC1`)\n**Second** (`UC2`)", {})
+        (
+            "Followed channels:\n**First** (`UC1`)\n**Second** (`UC2`)",
+            {"ephemeral": True},
+        )
     ]
 
 
@@ -2461,9 +2522,13 @@ async def test_autosummary_list_channels_splits_messages_at_discord_limit():
     interaction = FakeInteraction()
 
     await Autosummary.listchannels.callback(cog, interaction)
+    assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
 
     assert len(interaction.followup.messages) > 1
-    assert all(len(content) <= 2_000 for content, _ in interaction.followup.messages)
+    assert all(
+        len(content) <= 2_000 and kwargs == {"ephemeral": True}
+        for content, kwargs in interaction.followup.messages
+    )
 
 
 @pytest.mark.asyncio
@@ -2809,9 +2874,7 @@ async def test_autosummary_processes_success_and_posts_summary(monkeypatch):
     await cog._process_pending_video(item)
 
     assert item.status is JobStatus.COMPLETED
-    assert target.messages == [
-        "**Video:** A stream\n**Channel:** Test\n\n**Intro**\nDetails\n\n**Outro**\nMore details"
-    ]
+    assert target.messages == ["Details", "More details"]
 
 
 @pytest.mark.asyncio

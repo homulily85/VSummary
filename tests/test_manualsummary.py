@@ -6,11 +6,16 @@ from unittest.mock import AsyncMock
 
 import discord
 import pytest
+from discord_fakes import make_text_channel, reload_job
 
 import vsummary.cogs.manualsummary.manualsummary as manualsummary_module
 from vsummary.cogs.manualsummary.manualsummary import ManualSummary
 from vsummary.cogs.summarizer.summarizer import Summarizer
-from vsummary.model.channel import JobStatus, ManualSummaryOperation, SummaryJob
+from vsummary.model.channel import (
+    JobStatus,
+    ManualSummaryOperation,
+    SummaryJob,
+)
 from vsummary.model.video import Topic
 from vsummary.services import summary_jobs
 from vsummary.settings import RuntimeConfig
@@ -357,14 +362,14 @@ async def test_topic_pages_link_to_source_and_keep_topic_indices(monkeypatch, co
     pages = [call.kwargs["embed"] for call in channel.send.await_args_list]
     topic_rows = []
     for index, page in enumerate(pages, start=1):
-        assert page.title == "Topics · Title"
+        assert page.title == "Title"
         assert page.url == job.source_url
         assert page.author.name == "Channel"
-        assert page.footer.text.startswith(f"Page {index}/{len(pages)} · {count} topic")
-        assert (
-            "/detail video_url_or_id:<URL or ID> topic_index:<number>"
-            in page.description
+        total = f"{count} topic" + ("" if count == 1 else "s")
+        assert page.footer.text == (
+            total if len(pages) == 1 else f"Page {index}/{len(pages)} · {total}"
         )
+        assert ("/detail <URL> <number>" in page.description) is (index == len(pages))
         rows = [row for row in page.description.splitlines() if row.startswith("**")]
         assert len(rows) <= 10
         topic_rows.extend(rows)
@@ -390,7 +395,7 @@ async def test_topic_embed_uses_source_label_when_metadata_is_missing(monkeypatc
     assert await cog._deliver(job)
 
     embed = channel.send.await_args.kwargs["embed"]
-    assert embed.title == "Topics · Twitch VOD"
+    assert embed.title == "Twitch VOD"
     assert embed.url == "https://www.twitch.tv/videos/12345"
     assert embed.author.name is None
 
@@ -425,7 +430,7 @@ async def test_topic_text_fallback_keeps_pages_safe(monkeypatch, long_url):
         body = call.args[0]
         assert len(body.encode("utf-16-le")) // 2 <= 2000
         assert f"Page {index}/{len(calls)} · 10 topics" in body
-        assert "/detail video_url_or_id:<URL or ID> topic_index:<number>" in body
+        assert ("/detail <URL> <number>" in body) is (index == len(calls))
         assert r"\*\*Mục\*\*" + " @\u200beveryone " in body
         assert (job.source_url in body) is not long_url
         assert "embed" not in call.kwargs
@@ -451,7 +456,7 @@ async def test_topic_delivery_falls_back_if_discord_rejects_embed(monkeypatch):
     assert await cog._deliver(job)
 
     embed_attempt, text_attempt = channel.send.await_args_list
-    assert embed_attempt.kwargs["embed"].title == "Topics · Title"
+    assert embed_attempt.kwargs["embed"].title == "Title"
     assert "**1.** Intro" in text_attempt.args[0]
     assert job.delivery_chunk_index == 1
 
@@ -602,15 +607,6 @@ async def test_generic_job_restores_url_for_generation(monkeypatch):
     assert job.delivery_chunks == ["**1.** Introduction"]
 
 
-def test_generic_detail_displays_title_without_missing_channel():
-    message = ManualSummary._format_detail(
-        {"topic_name": "Introduction", "detail": "Details"},
-        SimpleNamespace(title="Talk", channel_name=None),
-    )
-
-    assert message == "**Video:** Talk\n\n**Introduction**\nDetails"
-
-
 @pytest.mark.asyncio
 async def test_generic_terminal_failure_is_delivered_as_failure_notice(monkeypatch):
     sent = []
@@ -735,115 +731,6 @@ async def test_twitch_audio_failure_is_logged_with_video_context(monkeypatch, ca
     assert job.status is JobStatus.READY_TO_DELIVER
     assert job.failure_notice
     assert job.last_error == str(error)
-
-
-@pytest.mark.asyncio
-async def test_detail_includes_video_and_channel_metadata(monkeypatch):
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace()
-    cog.worker_id = "worker"
-    cog._save = AsyncMock(return_value=True)
-    job = SummaryJob.model_construct(
-        job_type="manual",
-        claimed_by="worker",
-        source="youtube",
-        video_id="dQw4w9WgXcQ",
-        operation=ManualSummaryOperation.DETAIL_ONE,
-        topic_index=0,
-        discord_channel_id=123,
-        requester_id=456,
-        next_attempt_at=datetime.now(UTC),
-    )
-    monkeypatch.setattr(
-        manualsummary_module,
-        "get_topic_details",
-        AsyncMock(return_value={"topic_name": "Introduction", "detail": "Details"}),
-    )
-    monkeypatch.setattr(
-        manualsummary_module,
-        "get_video_metadata",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                title="Test Stream", channel_name="Test Channel"
-            )
-        ),
-        raising=False,
-    )
-
-    await cog._generate(job)
-
-    assert job.delivery_chunks == [
-        (
-            "**Video:** Test Stream\n**Channel:** Test Channel\n\n"
-            "**Introduction**\nDetails"
-        )
-    ]
-
-
-@pytest.mark.asyncio
-async def test_all_details_include_video_and_channel_metadata_once(monkeypatch):
-    cog = ManualSummary.__new__(ManualSummary)
-    cog.worker_id = "worker"
-    cog.settings = None
-    cog.bot = SimpleNamespace(
-        fetch_channel=None,
-        message_rate_limiter=None,
-        settings=None,
-        video_work=VideoWorkCoordinator(),
-        notebook_client=object(),
-    )
-    cog.settings = SimpleNamespace()
-    cog.worker_id = "worker"
-    cog._save = AsyncMock(return_value=True)
-    job = SummaryJob.model_construct(
-        job_type="manual",
-        claimed_by="worker",
-        source="youtube",
-        video_id="dQw4w9WgXcQ",
-        operation=ManualSummaryOperation.DETAIL_ALL,
-        discord_channel_id=123,
-        requester_id=456,
-        next_attempt_at=datetime.now(UTC),
-    )
-    monkeypatch.setattr(
-        manualsummary_module,
-        "get_topic_details_all",
-        AsyncMock(
-            return_value=[
-                {"topic_name": "Introduction", "detail": "First details"},
-                {"topic_name": "Conclusion", "detail": "Last details"},
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        manualsummary_module,
-        "get_video_metadata",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                title="Test Stream", channel_name="Test Channel"
-            )
-        ),
-        raising=False,
-    )
-
-    await cog._generate(job)
-
-    assert job.delivery_chunks == [
-        (
-            "**Video:** Test Stream\n**Channel:** Test Channel\n\n"
-            "**Introduction**\nFirst details"
-        ),
-        "**Conclusion**\nLast details",
-    ]
 
 
 @pytest.mark.asyncio
@@ -985,3 +872,220 @@ async def test_manual_lost_lease_after_generation_does_not_deliver(monkeypatch):
     )
     await cog._process(job)
     cog._deliver.assert_not_awaited()
+
+
+def http_error(error_type, status, code):
+    return error_type(SimpleNamespace(status=status, reason="error"), {"code": code})
+
+
+async def generate_details(monkeypatch, details, *, index=None, **job_options):
+    """Generate a detail job for one topic, or every topic without an index."""
+    one = index is not None
+    cog, job = make_manual_fallback_job(
+        operation=ManualSummaryOperation.DETAIL_ONE
+        if one
+        else ManualSummaryOperation.DETAIL_ALL,
+        **job_options,
+    )
+    job.topic_index = index
+    monkeypatch.setattr(
+        manualsummary_module,
+        "get_topic_details" if one else "get_topic_details_all",
+        AsyncMock(return_value=details[0] if one else details),
+    )
+    await cog._generate(job)
+    assert job.status is JobStatus.READY_TO_DELIVER
+    return cog, reload_job(job)
+
+
+TWO_DETAILS = [
+    {"topic_name": "Intro", "detail": "First"},
+    {"topic_name": "Outro", "detail": "Last"},
+]
+
+
+@pytest.mark.asyncio
+async def test_detail_is_posted_as_a_numbered_card(monkeypatch):
+    cog, job = await generate_details(
+        monkeypatch, [{"topic_name": "*Intro*", "detail": "**Bold** text"}], index=2
+    )
+    channel, message, _ = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver(job)
+
+    call = channel.send.await_args
+    embed = call.kwargs["embed"]
+    assert embed.title == r"3. \*Intro\*"
+    assert embed.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert embed.author.name == "Channel"
+    assert embed.description == "**Bold** text"
+    assert embed.footer.text == "Title · Topic 3"
+    assert call.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+    channel.send.assert_awaited_once()
+    message.create_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("letter", ["x", "😀"])
+async def test_long_detail_is_split_into_labelled_parts(monkeypatch, letter):
+    detail = letter * 5000
+    cog, job = await generate_details(
+        monkeypatch, [{"topic_name": "Intro", "detail": detail}], index=0
+    )
+    channel, _, _ = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver(job)
+
+    embeds = [call.kwargs["embed"] for call in channel.send.await_args_list]
+    assert len(embeds) > 1
+    assert "".join(embed.description for embed in embeds) == detail
+    for part, embed in enumerate(embeds, start=1):
+        assert len(embed.description.encode("utf-16-le")) // 2 <= 4096
+        assert embed.title == "1. Intro"
+        assert embed.footer.text == f"Title · Topic 1 · Part {part}/{len(embeds)}"
+
+
+@pytest.mark.asyncio
+async def test_detail_card_without_metadata_or_a_linkable_url(monkeypatch):
+    monkeypatch.setattr(
+        manualsummary_module, "get_video_metadata", AsyncMock(return_value=None)
+    )
+    cog, job = await generate_details(
+        monkeypatch, [{"topic_name": "Intro", "detail": "Text"}], index=0
+    )
+    job.title = job.channel_name = None
+    job.source = "yt_dlp"
+    job.source_url = "https://example.org/" + "x" * 2048
+    channel, _, _ = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver(job)
+
+    embed = channel.send.await_args.kwargs["embed"]
+    assert embed.url is None
+    assert embed.author.name is None
+    assert embed.footer.text == "Media · Topic 1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_detail_falls_back_to_bounded_text(monkeypatch, rejected):
+    cog, job = await generate_details(
+        monkeypatch, [{"topic_name": "Intro", "detail": "x" * 4000}], index=0
+    )
+    channel, _, _ = make_text_channel(embeds=rejected)
+    if rejected:
+        channel.send.side_effect = [
+            http_error(discord.Forbidden, 403, 50013),
+            *[None] * 5,
+        ]
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver(job)
+
+    calls = channel.send.await_args_list[int(rejected) :]
+    text = "".join(call.args[0] for call in calls)
+    assert calls[0].args[0].startswith("**1. Intro**")
+    assert text.count("x") == 4000
+    assert text.endswith("Title · Topic 1")
+    for call in calls:
+        assert len(call.args[0].encode("utf-16-le")) // 2 <= 2000
+        assert call.kwargs["allowed_mentions"].to_dict() == {"parse": []}
+
+
+@pytest.mark.asyncio
+async def test_all_details_are_posted_in_a_thread(monkeypatch):
+    cog, job = await generate_details(monkeypatch, TWO_DETAILS)
+    job.title = "😀" * 80
+    channel, message, thread = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver(job)
+
+    channel.send.assert_awaited_once()
+    card = channel.send.await_args.kwargs["embed"]
+    assert card.title == job.title
+    assert card.author.name == "Channel"
+    assert not card.description
+    assert card.footer.text == "2 topics"
+    name = message.create_thread.await_args.kwargs["name"]
+    assert name and len(name.encode("utf-16-le")) // 2 <= 100
+    assert [c.kwargs["embed"].title for c in thread.send.await_args_list] == [
+        "1. Intro",
+        "2. Outro",
+    ]
+    assert job.status is JobStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["permission", "rejected", "thread", "single"])
+async def test_all_details_stay_in_the_channel_without_a_new_thread(monkeypatch, case):
+    details = TWO_DETAILS[:1] if case == "single" else TWO_DETAILS
+    cog, job = await generate_details(monkeypatch, details)
+    channel, message, _ = make_text_channel(threads=case != "permission")
+    if case == "rejected":
+        message.create_thread.side_effect = http_error(discord.Forbidden, 403, 50013)
+    elif case == "thread":
+        channel = SimpleNamespace(send=channel.send)
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver(job)
+
+    titles = [c.kwargs["embed"].title for c in channel.send.await_args_list]
+    expected = ["1. Intro", "2. Outro"][: len(details)]
+    assert titles == (["Title", *expected] if case == "rejected" else expected)
+    assert message.create_thread.await_count == (case == "rejected")
+
+
+@pytest.mark.asyncio
+async def test_detail_delivery_resumes_in_the_same_thread(monkeypatch):
+    cog, job = await generate_details(monkeypatch, TWO_DETAILS)
+    channel, message, thread = make_text_channel()
+    thread.send.side_effect = [None, RuntimeError("Discord unavailable")]
+    cog.bot.get_channel = lambda _: channel
+    assert not await cog._deliver(job)
+    assert job.delivery_chunk_index == 1
+
+    job = reload_job(job)
+    thread.send = AsyncMock()
+    cog.bot.get_channel = {123: channel, 999: thread}.get
+    assert await cog._deliver(job)
+
+    assert thread.send.await_args.kwargs["embed"].title == "2. Outro"
+    thread.send.assert_awaited_once()
+    channel.send.assert_awaited_once()
+    message.create_thread.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_thread_creation_retry_reuses_the_posted_card(monkeypatch):
+    cog, job = await generate_details(monkeypatch, TWO_DETAILS)
+    channel, message, thread = make_text_channel()
+    message.create_thread.side_effect = [RuntimeError("Discord unavailable"), thread]
+    cog.bot.get_channel = {123: channel}.get
+    cog.bot.fetch_channel = AsyncMock(
+        side_effect=http_error(discord.NotFound, 404, 10003)
+    )
+    assert not await cog._deliver(job)
+    assert job.status is JobStatus.READY_TO_DELIVER
+
+    job = reload_job(job)
+    assert await cog._deliver(job)
+
+    channel.send.assert_awaited_once()
+    channel.get_partial_message.assert_called_once_with(999)
+    assert thread.send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_lost_lease_after_posting_the_card_stops_delivery(monkeypatch):
+    cog, job = await generate_details(monkeypatch, TWO_DETAILS)
+    channel, message, _ = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+    cog._save = AsyncMock(side_effect=[True, False, False])
+
+    assert not await cog._deliver(job)
+
+    message.create_thread.assert_not_awaited()

@@ -38,7 +38,7 @@ async def invoke_quota(get_usage):
     followup.send.assert_not_awaited()
     response.send_message.assert_awaited_once()
     reply = response.send_message.await_args
-    assert not reply.kwargs.get("ephemeral", False)
+    assert reply.kwargs == {"ephemeral": True}
     return reply.args[0]
 
 

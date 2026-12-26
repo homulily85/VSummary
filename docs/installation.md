@@ -52,10 +52,13 @@ brew install ffmpeg
    secret.
 3. In **OAuth2 → URL Generator**, select the `bot` and `applications.commands`
    scopes, then open the generated URL to invite the bot to your server.
-4. Grant the bot these permissions in the destination channel:
+4. Grant the bot these permissions in each destination channel, including the
+   automatic-summary channel:
    - **View Channel**
    - **Send Messages**
-   - **Send Messages in Threads**, when threads are used
+   - **Embed Links**, to post results as cards instead of plain text
+   - **Create Public Threads** and **Send Messages in Threads**, to collect the
+     details of all topics in a thread
 
 ### 4. Configure secrets and operational settings
 

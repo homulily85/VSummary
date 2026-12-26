@@ -12,9 +12,11 @@ class Version(commands.Cog):
 
     @app_commands.command(name="version", description="Show the bot's current version.")
     async def version(self, interaction: discord.Interaction):
-        """Reply with the version of the installed VSummary package."""
+        """Privately reply with the version of the installed VSummary package."""
         installed_version = metadata.version("vsummary")
-        await interaction.response.send_message(f"VSummary v{installed_version}")
+        await interaction.response.send_message(
+            f"VSummary v{installed_version}", ephemeral=True
+        )
 
 
 async def setup(bot):

@@ -18,6 +18,11 @@ from vsummary.model.channel import (
 )
 from vsummary.model.video import Topic
 from vsummary.services.notebook_quota import NotebookQuotaExceeded
+from vsummary.services.result_cards import (
+    format_detail_chunks,
+    resolve_detail_destination,
+    send_detail_card,
+)
 from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.services.summary_retry import delivery_failure, source_failure
 from vsummary.settings import (
@@ -476,7 +481,11 @@ class Autosummary(commands.Cog):
         return None
 
     async def _deliver_for_job(self, job):
-        """Render missing chunks and deliver the remaining automatic summary payload.
+        """Render missing cards and deliver the remaining automatic summary payload.
+
+        Post an overview in the configured channel and the topics in its thread when
+        Discord allows it. Send failure notices and text saved by earlier versions
+        unchanged.
 
         Args:
             job: Automatic job with stored topic details or previously rendered chunks.
@@ -489,10 +498,25 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If a job checkpoint cannot be saved.
         """
         if not job.delivery_chunks:
-            job.delivery_chunks = split_message(
-                self._summary_message(job, job.summary_details)
+            job.delivery_chunks, job.detail_headings = format_detail_chunks(
+                [self._as_topic(detail) for detail in job.summary_details]
             )
             job.delivery_chunk_index = 0
+        has_cards = bool(job.detail_headings) and not job.failure_notice
+
+        async def resolve_channel():
+            """Resolve the configured channel, or the thread for its topic cards.
+
+            Raises:
+                discord.HTTPException: If the overview or thread cannot be created.
+                LeaseLostError: If another worker owns the job.
+            """
+            channel = await self._get_auto_summary_channel()
+            if channel is None or not has_cards:
+                return channel
+            return await resolve_detail_destination(
+                self.bot, channel, job, self._save_item
+            )
 
         async def send(channel, chunk):
             """Send one automatic-job chunk through the shared rate limiter.
@@ -504,10 +528,17 @@ class Autosummary(commands.Cog):
             Raises:
                 discord.HTTPException: If Discord cannot send the chunk.
             """
+            if has_cards:
+                await send_detail_card(self.bot, channel, job, chunk)
+                return
             await send_limited(self.bot, channel.send, chunk)
 
         return await self.jobs.deliver(
-            job, self._get_auto_summary_channel, send, self._save_item
+            job,
+            resolve_channel,
+            send,
+            self._save_item,
+            checkpoint_each_chunk=has_cards,
         )
 
     async def _handle_source_error(
@@ -557,26 +588,6 @@ class Autosummary(commands.Cog):
         delivery_failure(job, exc, self.config)
         self._release_lease(job)
         return await self._save_item(job)
-
-    def _summary_message(self, job: SummaryJob, details) -> str:
-        """Render the video heading and ordered topics as Discord Markdown.
-
-        Args:
-            job: Automatic job with a title and channel name.
-            details: Iterable of topic objects or detail mappings.
-
-        Returns:
-            Unsplit message containing the metadata and topic explanations.
-
-        Raises:
-            KeyError: If a detail mapping lacks its topic name.
-            pydantic.ValidationError: If a detail mapping fails topic validation.
-        """
-        message = f"**Video:** {job.title}\n**Channel:** {job.channel_name}"
-        for detail in details:
-            topic = self._as_topic(detail)
-            message += f"\n\n**{topic.name}**\n{topic.detail or ''}"
-        return message
 
     def _failure_message(self, job: SummaryJob):
         """Format a notice describing a generation failure and the attempted source modes.
@@ -852,7 +863,7 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If the subscription cannot be read or saved,
                 except for handled duplicate inserts.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         try:
             channel = await self.holodex.fetch_channel(channel_id)
         except ChannelNotFoundError:
@@ -860,6 +871,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel '{channel_id}' was not found on Holodex.",
+                ephemeral=True,
             )
             return
         except (TransientHolodexError, PermanentHolodexError) as exc:
@@ -879,6 +891,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"An error occurred while fetching channel '{channel_id}' from Holodex.",
+                ephemeral=True,
             )
             return
 
@@ -890,6 +903,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel **{channel.name}** (`{channel_id}`) is already being followed.",
+                ephemeral=True,
             )
             return
         try:
@@ -903,12 +917,14 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel **{channel.name}** (`{channel_id}`) is already being followed.",
+                ephemeral=True,
             )
             return
         await send_limited(
             self.bot,
             interaction.followup.send,
             f"Added channel **{channel.name}** (`{channel_id}`) for automatic summaries.",
+            ephemeral=True,
         )
 
     @app_commands.command(
@@ -932,7 +948,7 @@ class Autosummary(commands.Cog):
             pymongo.errors.PyMongoError: If MongoDB cannot read or delete the
                 subscription or jobs.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         result = await FollowedChannel.find_one(
             FollowedChannel.channel_id == channel_id
         )
@@ -941,6 +957,7 @@ class Autosummary(commands.Cog):
                 self.bot,
                 interaction.followup.send,
                 f"Channel '{channel_id}' is not being followed.",
+                ephemeral=True,
             )
             return
         await result.delete()
@@ -957,6 +974,7 @@ class Autosummary(commands.Cog):
             self.bot,
             interaction.followup.send,
             f"Removed channel '{channel_id}' and its pending videos.",
+            ephemeral=True,
         )
 
     @app_commands.command(
@@ -974,18 +992,21 @@ class Autosummary(commands.Cog):
             discord.InteractionResponded: If the interaction was already answered.
             pymongo.errors.PyMongoError: If the subscription list cannot be loaded.
         """
-        await interaction.response.defer(thinking=True)
+        await interaction.response.defer(thinking=True, ephemeral=True)
         channels = await FollowedChannel.find().to_list()
         if not channels:
             await send_limited(
                 self.bot,
                 interaction.followup.send,
                 "No channels are currently followed for automatic summaries.",
+                ephemeral=True,
             )
             return
         lines = [f"**{channel.name}** (`{channel.channel_id}`)" for channel in channels]
         for chunk in split_message("Followed channels:\n" + "\n".join(lines)):
-            await send_limited(self.bot, interaction.followup.send, chunk)
+            await send_limited(
+                self.bot, interaction.followup.send, chunk, ephemeral=True
+            )
 
 
 async def setup(bot):

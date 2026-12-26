@@ -29,14 +29,14 @@ class Quota(commands.Cog):
         name="quota", description="Show the bot's current NotebookLM quota."
     )
     async def quota(self, interaction: discord.Interaction):
-        """Read quota and send a public response within Discord's reply window."""
+        """Read quota and send a private response within Discord's reply window."""
         try:
             # Leave time for the initial Discord response without deferring.
             async with asyncio.timeout(60):
                 usage = await self.bot.notebook_client.settings.get_usage()
         except (NotebookLMError, TimeoutError) as exc:
             logger.warning("Could not read NotebookLM quota (%s).", type(exc).__name__)
-            await interaction.response.send_message(QUOTA_UNAVAILABLE)
+            await interaction.response.send_message(QUOTA_UNAVAILABLE, ephemeral=True)
             return
 
         if not usage.enabled:
@@ -56,7 +56,7 @@ class Quota(commands.Cog):
                 )
             message = "\n".join(lines)
 
-        await interaction.response.send_message(message)
+        await interaction.response.send_message(message, ephemeral=True)
 
 
 async def setup(bot: Bot):

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from discord_fakes import make_text_channel, reload_job
 
 import vsummary.cogs.autosummary.autosummary as autosummary_module
 from vsummary.cogs.autosummary.autosummary import Autosummary
@@ -46,6 +47,9 @@ async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
 
 class FakeJob:
     source = "youtube"
+    source_url = None
+    detail_headings = ()
+    thread_starter_id = None
     failure_notice = False
     id = None
     youtube_audio_fallback = False
@@ -422,8 +426,8 @@ async def test_delivery_retry_resumes_after_the_last_confirmed_chunk():
     sent = []
 
     class Target:
-        async def send(self, chunk):
-            sent.append(chunk)
+        async def send(self, _content, *, embed, **_kwargs):
+            sent.append(embed.footer.text)
             if len(sent) == 2:
                 raise RuntimeError("discord down")
 
@@ -443,18 +447,18 @@ async def test_delivery_retry_resumes_after_the_last_confirmed_chunk():
     cog.settings = SimpleNamespace(auto_summary_channel_id=123, delivery_retry_limit=3)
     job = FakeJob()
     job.status = JobStatus.DELIVERING
-    job.summary_details = [Topic(name="Topic", detail="a" * 2_100)]
+    job.summary_details = [Topic(name="Topic", detail="a" * 5_000)]
 
     await cog._deliver_for_job(job)
 
     assert job.status is JobStatus.READY_TO_DELIVER
     assert job.delivery_chunk_index == 1
-    assert job.saved == 2  # Initial state and error progress.
+    assert job.saved == 3  # Initial state, first part, and error progress.
     first_chunk = sent[0]
 
     class WorkingTarget:
-        async def send(self, chunk):
-            sent.append(chunk)
+        async def send(self, _content, *, embed, **_kwargs):
+            sent.append(embed.footer.text)
 
     cog.bot = SimpleNamespace(
         fetch_channel=None,
@@ -468,7 +472,7 @@ async def test_delivery_retry_resumes_after_the_last_confirmed_chunk():
     assert sent.count(first_chunk) == 1
     assert job.status is JobStatus.COMPLETED
     assert job.delivery_chunk_index == len(job.delivery_chunks)
-    assert job.saved == 4  # Retry initial state and completion add two saves.
+    assert job.saved == 5  # Retry initial state and completion add two saves.
 
 
 @pytest.mark.asyncio
@@ -836,3 +840,98 @@ async def test_owned_job_writes_include_the_current_claimed_by(monkeypatch):
         "job_type": "auto",
         "claimed_by": "worker",
     }
+
+
+def make_auto_delivery(topics):
+    cog, job = make_youtube_fallback_job()
+    job.summary_details = topics
+    job.status = JobStatus.DELIVERING
+    job.claimed_by = "worker"
+    channel, message, thread = make_text_channel()
+    cog.bot.get_channel = lambda _: channel
+    return cog, job, channel, message, thread
+
+
+TWO_TOPICS = [
+    Topic(name="Intro", detail="First"),
+    Topic(name="Outro", detail="Last"),
+]
+
+
+@pytest.mark.asyncio
+async def test_auto_summary_posts_an_overview_and_a_thread():
+    cog, job, channel, message, thread = make_auto_delivery(TWO_TOPICS)
+
+    assert await cog._deliver_for_job(job)
+
+    channel.send.assert_awaited_once()
+    card = channel.send.await_args.kwargs["embed"]
+    assert card.title == "Title"
+    assert card.url == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert card.author.name == "Channel"
+    assert card.description is None
+    assert card.footer.text == "2 topics"
+    message.create_thread.assert_awaited_once_with(name="Title")
+    embeds = [call.kwargs["embed"] for call in thread.send.await_args_list]
+    assert [(e.title, e.description, e.footer.text) for e in embeds] == [
+        ("1. Intro", "First", "Title · Topic 1"),
+        ("2. Outro", "Last", "Title · Topic 2"),
+    ]
+    assert job.status is JobStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_auto_overview_without_embeds_omits_topic_names():
+    cog, job, *_ = make_auto_delivery(TWO_TOPICS)
+    channel, _, thread = make_text_channel(embeds=False)
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver_for_job(job)
+
+    channel.send.assert_awaited_once()
+    assert channel.send.await_args.args[0] == (
+        "**Title**\n<https://www.youtube.com/watch?v=dQw4w9WgXcQ>\n2 topics"
+    )
+    assert thread.send.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_auto_summary_without_thread_permission_stays_in_the_channel():
+    cog, job, _, _, _ = make_auto_delivery(TWO_TOPICS)
+    channel, message, _ = make_text_channel(threads=False)
+    cog.bot.get_channel = lambda _: channel
+
+    assert await cog._deliver_for_job(job)
+
+    titles = [call.kwargs["embed"].title for call in channel.send.await_args_list]
+    assert titles == ["1. Intro", "2. Outro"]
+    message.create_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_auto_delivery_resumes_in_the_same_thread():
+    cog, job, channel, message, thread = make_auto_delivery(TWO_TOPICS)
+    thread.send.side_effect = [None, RuntimeError("Discord unavailable")]
+    assert not await cog._deliver_for_job(job)
+
+    job = reload_job(job)
+    thread.send = AsyncMock()
+    cog.bot.get_channel = {123: channel, 999: thread}.get
+    assert await cog._deliver_for_job(job)
+
+    thread.send.assert_awaited_once()
+    assert thread.send.await_args.kwargs["embed"].title == "2. Outro"
+    channel.send.assert_awaited_once()
+    message.create_thread.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_auto_text_saved_before_cards_is_delivered_unchanged():
+    cog, job, channel, message, _ = make_auto_delivery(TWO_TOPICS)
+    job.delivery_chunks = ["old first", "old second"]
+    job.delivery_chunk_index = 1
+
+    assert await cog._deliver_for_job(job)
+
+    channel.send.assert_awaited_once_with("old second")
+    message.create_thread.assert_not_awaited()
