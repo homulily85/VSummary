@@ -31,6 +31,10 @@ class VideoWorkCoordinator:
         """Start with an empty registry of video locks."""
         self._states: dict[tuple[str, str], _VideoWorkState] = {}
 
+    def busy_videos(self) -> list[tuple[str, str]]:
+        """List the source and ID of each video that is in use or waited for."""
+        return list(self._states)
+
     @asynccontextmanager
     async def for_video(self, ref: VideoRef):
         """Hold exclusive work access for a video within an asynchronous context.

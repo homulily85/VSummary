@@ -343,7 +343,8 @@ Key points an agent should know before touching `util/summarizer.py`:
   Only the `/topics` and `/detail` job output, which the `ManualSummary` worker
   sends to the channel, is public.
 - Both workers claim one job atomically, finish it, then claim the next. Do not claim
-  jobs in batches: a waiting job must stay `queued` so it can be cancelled. Keep
+  jobs in batches: a waiting job must stay `queued` so it can be cancelled. The manual
+  worker also passes `video_work.busy_videos()` so a busy video does not block others. Keep
   generation and Discord delivery as separate retryable phases, and preserve
   the persisted summary payload across delivery failures.
 - `/topics`, `/detail` and automatic results are embeds built and sent by

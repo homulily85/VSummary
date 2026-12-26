@@ -160,7 +160,9 @@ across processes and restarts.
 
 Each worker finishes one job before claiming the next, so waiting jobs stay `queued`
 and can still be cancelled. Saved results are posted first; then the job that has been
-due longest runs next.
+due longest runs next. The manual worker skips requests for a video that is in use, for
+example by an automatic summary, and checks them again every ten seconds. The automatic
+worker waits for a busy video instead, because its next poll can be 30 minutes away.
 
 A failed poll, for example while MongoDB is unavailable, is logged and tried again at
 the next one: 10 seconds later for manual jobs and 30 minutes later for automatic

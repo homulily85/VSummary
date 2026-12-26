@@ -1,7 +1,7 @@
 """Worker ownership and resumable delivery for MongoDB-backed summary jobs."""
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from logging import Logger
@@ -59,12 +59,18 @@ class SummaryJobService:
         """
         return {"_id": job.id, "job_type": self.job_type, "claimed_by": self.worker_id}
 
-    async def claim_next_job(self) -> SummaryJob | None:
+    async def claim_next_job(
+        self, busy_videos: Collection[tuple[str, str]] = ()
+    ) -> SummaryJob | None:
         """Claim the job this worker should run next.
 
         Saved results come first, then the job that has been due longest. This includes
         active jobs with missing or expired leases. Log and skip records that cannot be
         read, so they do not block other jobs.
+
+        Args:
+            busy_videos: Source and ID of videos whose jobs should not start generating
+                yet. Their saved results can still be posted.
 
         Returns:
             Claimed job in its generation or delivery phase, or ``None`` if none is due.
@@ -72,11 +78,11 @@ class SummaryJobService:
         Raises:
             pymongo.errors.PyMongoError: If a MongoDB claim operation fails.
         """
-        for waiting, active in (
-            (JobStatus.READY_TO_DELIVER, JobStatus.DELIVERING),
-            (JobStatus.QUEUED, JobStatus.GENERATING),
+        for waiting, active, skipped in (
+            (JobStatus.READY_TO_DELIVER, JobStatus.DELIVERING, ()),
+            (JobStatus.QUEUED, JobStatus.GENERATING, busy_videos),
         ):
-            while (record := await self._claim_record(waiting, active)) is not None:
+            while record := await self._claim_record(waiting, active, skipped):
                 try:
                     return SummaryJob.model_validate(record)
                 except ValidationError as exc:
@@ -92,12 +98,18 @@ class SummaryJobService:
                     )
         return None
 
-    async def _claim_record(self, waiting: JobStatus, active: JobStatus) -> dict | None:
+    async def _claim_record(
+        self,
+        waiting: JobStatus,
+        active: JobStatus,
+        skipped_videos: Collection[tuple[str, str]],
+    ) -> dict | None:
         """Atomically lease the longest-due record in one phase.
 
         Args:
             waiting: Status of jobs waiting for the phase.
             active: Status of jobs in the phase, reclaimed once their lease expires.
+            skipped_videos: Source and ID of videos whose jobs are left alone.
 
         Returns:
             Updated record, or ``None`` if no job is due.
@@ -106,21 +118,27 @@ class SummaryJobService:
             pymongo.errors.PyMongoError: If the MongoDB operation fails.
         """
         now = datetime.now(UTC)
+        query: dict[str, object] = {
+            "job_type": self.job_type,
+            "$or": [
+                {"status": waiting.value, "next_attempt_at": {"$lte": now}},
+                {
+                    "status": active.value,
+                    "$or": [
+                        {"lease_expires_at": {"$lte": now}},
+                        {"lease_expires_at": None},
+                        {"lease_expires_at": {"$exists": False}},
+                    ],
+                },
+            ],
+        }
+        if skipped_videos:
+            query["$nor"] = [
+                {"source": source, "video_id": video_id}
+                for source, video_id in skipped_videos
+            ]
         return await SummaryJob.get_pymongo_collection().find_one_and_update(
-            {
-                "job_type": self.job_type,
-                "$or": [
-                    {"status": waiting.value, "next_attempt_at": {"$lte": now}},
-                    {
-                        "status": active.value,
-                        "$or": [
-                            {"lease_expires_at": {"$lte": now}},
-                            {"lease_expires_at": None},
-                            {"lease_expires_at": {"$exists": False}},
-                        ],
-                    },
-                ],
-            },
+            query,
             {
                 "$set": {
                     "status": active.value,

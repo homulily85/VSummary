@@ -78,3 +78,14 @@ async def test_completed_and_failed_work_is_removed_from_coordinator():
             raise RuntimeError("failed")
 
     assert not coordinator._states
+
+
+@pytest.mark.asyncio
+async def test_busy_videos_lists_only_videos_in_use():
+    coordinator = VideoWorkCoordinator()
+    assert coordinator.busy_videos() == []
+
+    async with coordinator.for_video(VideoRef(source="twitch", video_id="1")):
+        assert coordinator.busy_videos() == [("twitch", "1")]
+
+    assert coordinator.busy_videos() == []

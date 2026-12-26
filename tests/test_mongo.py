@@ -6,6 +6,7 @@ Each test uses and removes its own randomly named test database.
 import os
 import uuid
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from beanie import init_beanie
@@ -18,6 +19,7 @@ from vsummary.util.auto_summary_topics import (
     get_ignored_auto_summary_topics,
     policy_ignores_video,
 )
+from vsummary.util.video import VideoRef
 
 
 @pytest.fixture
@@ -200,3 +202,34 @@ async def test_restarted_worker_continues_a_job_released_at_shutdown(database, s
     assert await restarted._claim_next_job() is None
     for job in (other_worker, finished):
         assert (await SummaryJob.get(job.id)).lease_expires_at == lease
+
+
+async def test_manual_worker_runs_other_videos_while_one_is_busy(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    async def add(minutes_due, **values):
+        job = manual_job(**values)
+        job.next_attempt_at = now - timedelta(minutes=minutes_due)
+        return await job.insert()
+
+    worker = make_manual_worker()
+    worker._process = AsyncMock()
+
+    async def poll():
+        worker._process.reset_mock()
+        await worker.process_due_jobs()
+        return [call.args[0].id for call in worker._process.await_args_list]
+
+    waiting = await add(3)
+    interrupted = await add(
+        2, status=JobStatus.GENERATING, lease_expires_at=now - timedelta(minutes=1)
+    )
+    same_id_elsewhere = await add(1, source="twitch")
+    saved = await add(0, status=JobStatus.READY_TO_DELIVER)
+
+    async with worker.bot.video_work.for_video(VideoRef("youtube", "video")):
+        # Posting a saved result does not need the video.
+        assert await poll() == [saved.id, same_id_elsewhere.id]
+        assert (await SummaryJob.get(waiting.id)).status is JobStatus.QUEUED
+
+    assert await poll() == [waiting.id, interrupted.id]

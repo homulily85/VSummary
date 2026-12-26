@@ -215,13 +215,16 @@ class ManualSummary(commands.Cog):
     async def _claim_next_job(self):
         """Claim the next manual job, including one with an expired or absent lease.
 
+        Leave jobs queued while the automatic worker uses their video, so they do not
+        hold up requests for other videos.
+
         Returns:
             Claimed job to generate or deliver, or ``None`` if none is due.
 
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
         """
-        return await self.jobs.claim_next_job()
+        return await self.jobs.claim_next_job(self.bot.video_work.busy_videos())
 
     async def _process(self, job):
         """Advance one manual job under a renewable lease.
