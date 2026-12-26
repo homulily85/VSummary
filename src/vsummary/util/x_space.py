@@ -25,7 +25,8 @@ _X_HOSTS = {
     "m.twitter.com",
     "mobile.twitter.com",
 }
-_SPACE_ID_RE = re.compile(r"[A-Za-z0-9]{13}")
+# Older Space IDs have 13 characters and newer ones have 14.
+_SPACE_ID_RE = re.compile(r"[A-Za-z0-9]{13,}")
 
 
 class XSpaceResolutionError(ValueError):

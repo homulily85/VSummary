@@ -8,16 +8,20 @@ from vsummary.util import audio
 from vsummary.util.video import VideoRef
 
 SPACE_ID = "1OwxWwQOPlNxQ"
+LONG_SPACE_ID = "1JQNqeoJBeVrkm"
 
 
 @pytest.mark.parametrize(
-    "value",
+    ("value", "space_id"),
     [
-        f"https://x.com/i/spaces/{SPACE_ID}",
-        f"https://mobile.twitter.com/i/spaces/{SPACE_ID}?ref=mobile",
+        (f"https://x.com/i/spaces/{SPACE_ID}", SPACE_ID),
+        (f"https://x.com/i/spaces/{LONG_SPACE_ID}", LONG_SPACE_ID),
+        (f"https://mobile.twitter.com/i/spaces/{SPACE_ID}?ref=mobile", SPACE_ID),
     ],
 )
-def test_parse_x_space_input_accepts_direct_urls_with_mobile_hosts_and_queries(value):
+def test_parse_x_space_input_accepts_direct_urls_with_mobile_hosts_and_queries(
+    value, space_id
+):
     from vsummary.util.x_space import XSpaceInputKind, parse_x_space_input
 
     parsed = parse_x_space_input(f"  {value}  ")
@@ -25,7 +29,14 @@ def test_parse_x_space_input_accepts_direct_urls_with_mobile_hosts_and_queries(v
     assert parsed is not None
     assert parsed.original_url == value
     assert parsed.kind is XSpaceInputKind.SPACE
-    assert parsed.input_id == SPACE_ID
+    assert parsed.input_id == space_id
+
+
+def test_yt_dlp_reads_the_whole_id_of_a_longer_space_url():
+    from yt_dlp.extractor.twitter import TwitterSpacesIE
+
+    url = f"https://x.com/i/spaces/{LONG_SPACE_ID}"
+    assert TwitterSpacesIE._match_id(url) == LONG_SPACE_ID
 
 
 @pytest.mark.parametrize(
@@ -47,8 +58,9 @@ def test_parse_x_space_input_accepts_status_urls_with_mobile_hosts_and_queries(v
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("space_id", [SPACE_ID, LONG_SPACE_ID])
 async def test_resolve_parsed_x_space_normalizes_a_status_url_to_its_archived_space(
-    monkeypatch, caplog
+    monkeypatch, caplog, space_id
 ):
     from vsummary.util import x_space
 
@@ -57,7 +69,7 @@ async def test_resolve_parsed_x_space_normalizes_a_status_url_to_its_archived_sp
         "_extract_x_space_info",
         lambda _: {
             "extractor_key": "TwitterSpaces",
-            "id": SPACE_ID,
+            "id": space_id,
             "live_status": "was_live",
             "formats": [{"url": "https://media.example/space.m3u8"}],
         },
@@ -70,8 +82,8 @@ async def test_resolve_parsed_x_space_normalizes_a_status_url_to_its_archived_sp
             )
         )
 
-    assert ref == VideoRef(source="x_space", video_id=SPACE_ID)
-    assert "Resolved archived X Space 1OwxWwQOPlNxQ." in caplog.messages
+    assert ref == VideoRef(source="x_space", video_id=space_id)
+    assert f"Resolved archived X Space {space_id}." in caplog.messages
 
 
 @pytest.mark.asyncio
