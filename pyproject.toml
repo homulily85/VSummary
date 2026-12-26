@@ -15,11 +15,11 @@ dependencies = [
     "httpx>=0.28.1",
     "notebooklm-py[headless]>=0.8.6",
     "rich>=15.0.0",
-    "yt-dlp>=2026.10.26",
+    "yt-dlp>=2026.12.12",
 ]
 
 [project.optional-dependencies]
-docker = ["yt-dlp-ejs>=0.8.0"]
+docker = ["yt-dlp-ejs>=0.9.0"]
 
 [dependency-groups]
 dev = [
