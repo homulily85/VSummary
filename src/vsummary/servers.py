@@ -4,6 +4,7 @@ from typing import Protocol
 
 from vsummary.model.channel import SummaryJob
 from vsummary.settings import RuntimeConfig, SettingsError
+from vsummary.util.summarizer import ContentRules
 
 
 class ServerPolicy(Protocol):
@@ -12,9 +13,11 @@ class ServerPolicy(Protocol):
     Attributes:
         guild_id: The only server the bot serves, or ``None`` if it can serve many.
             Commands are then registered globally, for server installs only.
+        content_rules: What new summaries must leave out, or ``None`` for no rules.
     """
 
     guild_id: int | None
+    content_rules: ContentRules | None
 
     def serves(self, guild_id: int | None) -> bool:
         """Tell whether the bot works in a server. Direct messages have no ID."""
@@ -25,13 +28,16 @@ class ServerPolicy(Protocol):
     async def before_generation(self, job: SummaryJob) -> None:
         """Approve NotebookLM work for a job whose result is not cached.
 
-        Raise ``GenerationDeferred`` to run the job later. Retries and partly cached
-        videos can call this again, so count work by job ID.
+        Raise ``GenerationDeferred`` to run the job later, or ``SummaryRefused`` to end
+        it. Retries and partly cached videos can call this again, so count work by job
+        ID.
         """
 
 
 class SingleServerPolicy:
     """Serve only the server set by ``discord.guild_id``."""
+
+    content_rules = None
 
     def __init__(self, config: RuntimeConfig):
         """Read the server and its channel from the configuration.

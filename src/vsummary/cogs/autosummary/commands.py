@@ -22,6 +22,7 @@ from vsummary.util.auto_summary_topics import (
 from vsummary.util.discord import send_limited, split_message
 from vsummary.util.holodex import (
     ChannelNotFoundError,
+    HolodexChannel,
     PermanentHolodexError,
     TransientHolodexError,
 )
@@ -39,6 +40,13 @@ class AutosummaryCommands(commands.Cog):
         """Bind the commands to the bot's Holodex client and send limiter."""
         self.bot = bot
         self.holodex = bot.holodex
+
+    def channel_refusal(self, channel: HolodexChannel) -> str | None:
+        """Explain why a channel may not be followed, or return ``None`` to allow it.
+
+        Subclasses can override this to add their own limits.
+        """
+        return None
 
     @app_commands.command(
         name="addignoredtopic",
@@ -199,6 +207,13 @@ class AutosummaryCommands(commands.Cog):
                 interaction.followup.send,
                 f"An error occurred while fetching channel '{channel_id}' from Holodex.",
                 ephemeral=True,
+            )
+            return
+
+        refusal = self.channel_refusal(channel)
+        if refusal is not None:
+            await send_limited(
+                self.bot, interaction.followup.send, refusal, ephemeral=True
             )
             return
 

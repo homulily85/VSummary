@@ -24,7 +24,11 @@ from vsummary.services import summary_jobs
 from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.settings import RuntimeConfig
 from vsummary.util.audio import MediaUnavailableError
-from vsummary.util.summarizer import InvalidSummaryResponse, PermanentSummaryError
+from vsummary.util.summarizer import (
+    ContentRules,
+    InvalidSummaryResponse,
+    PermanentSummaryError,
+)
 from vsummary.util.video import parse_non_space_video_source
 
 
@@ -217,6 +221,7 @@ async def test_manual_audio_fallback_resumes_each_operation(
     assert options == {
         "use_youtube_audio": True,
         "config": cog.config,
+        "content_rules": cog.bot.policy.content_rules,
     }
     assert summary.await_args.args[1].source == "youtube"
     assert job.title == "Title"
@@ -1106,3 +1111,23 @@ async def test_manual_worker_claims_the_next_job_after_finishing_one():
         "process second",
         "claim None",
     ]
+
+
+@pytest.mark.parametrize("operation", list(ManualSummaryOperation))
+async def test_refused_summary_tells_the_user_without_a_retry(
+    fake_storage, caplog, operation
+):
+    cog, job = make_manual_fallback_job(operation=operation)
+    cog.bot.notebook_client = FakeNotebookClient(
+        answers=['[{"name": "NOTHING_ALLOWED"}]']
+    )
+    cog.bot.policy.content_rules = ContentRules("Rule.", "Not allowed here.")
+    cog.settings = RuntimeConfig()
+
+    await cog._generate(job)
+
+    assert job.status is JobStatus.READY_TO_DELIVER
+    assert job.failure_notice
+    assert job.delivery_chunks == ["Not allowed here."]
+    assert len(cog.bot.notebook_client.prompts) == 1
+    assert not [r for r in caplog.records if r.levelname in {"WARNING", "ERROR"}]

@@ -43,7 +43,8 @@ and admins can override it under Integrations.
 off. Another Python program can install this package and call `main.run_bot` with:
 
 - `policy`: a `ServerPolicy` that decides which servers are served, where each one's
-  automatic summaries go, and whether a job may start NotebookLM work. With
+  automatic summaries go, whether a job may start NotebookLM work, and what new
+  summaries must leave out. With
   `guild_id = None`, commands are registered globally, for server installs only.
 - `extensions`: the modules to load instead of `bot.DEFAULT_EXTENSIONS`.
 - `extra_models`: additional Beanie documents.
@@ -53,10 +54,18 @@ or, without any, `vsummary`.
 
 `ServerPolicy.before_generation` runs only when a result is not cached, after the
 NotebookLM account check and before a notebook is created. Raising
-`GenerationDeferred` postpones the job without using a retry. Retries can call it again
-for the same job, so implementations must count work by job ID. A subclass of
-`Summarizer` can override `prepare_request` to refuse a manual request before it is
-queued.
+`GenerationDeferred` postpones the job without using a retry. Raising `SummaryRefused`
+ends it: a manual request gets the message, and an automatic job is cancelled without a
+notice. Retries can call it again for the same job, so implementations must count work
+by job ID.
+
+`ServerPolicy.content_rules` adds instructions to the topic-list and detail questions.
+If NotebookLM answers that they exclude the whole video, the job is refused in the same
+way and no topics are saved. Results that are already saved are not checked again.
+
+A subclass of `Summarizer` can override `prepare_request` to refuse a manual request
+before it is queued. A subclass of `AutosummaryCommands` can override `channel_refusal`
+to refuse a channel.
 
 ## Request workflows
 

@@ -181,3 +181,24 @@ async def test_other_chat_failures_keep_existing_classification(message):
             topic_count=17,
         )
     assert caught.value is error
+
+
+RULES = summarizer.ContentRules("Leave out the secret part.", "Not allowed.")
+
+
+def test_content_rules_come_before_the_output_instructions():
+    topics = [Topic(name="🎵" * 100) for _ in range(3)]
+    detail = summarizer._topic_prompt(topics, 1, content_rules=RULES)
+    topic_list = summarizer._topic_list_prompt(content_rules=RULES)
+
+    assert 0 < detail.index(RULES.instructions) < detail.index("Return only the prose")
+    assert 0 < topic_list.index(RULES.instructions) < topic_list.index("Return a JSON")
+    assert summarizer.NOTHING_ALLOWED in topic_list
+    assert summarizer.NOTHING_ALLOWED not in detail
+
+
+def test_prompts_without_content_rules_mention_none():
+    assert summarizer.NOTHING_ALLOWED not in summarizer._topic_list_prompt()
+    plain = summarizer._topic_prompt([Topic(name="A")], 0)
+    ruled = summarizer._topic_prompt([Topic(name="A")], 0, content_rules=RULES)
+    assert ruled.replace(f"{RULES.instructions} ", "") == plain

@@ -20,6 +20,7 @@ from vsummary.util.holodex import TransientHolodexError
 from vsummary.util.summarizer import (
     InvalidSummaryResponse,
     PermanentSummaryError,
+    SummaryRefused,
     TransientSummaryError,
 )
 
@@ -847,7 +848,7 @@ async def test_policy_can_postpone_generation_without_using_a_retry():
     retry_at = datetime.now(UTC) + timedelta(hours=3)
     cog.bot.policy.before_generation.side_effect = GenerationDeferred("limit", retry_at)
 
-    async def summarize(_ref, *, before_notebook):
+    async def summarize(_ref, *, before_notebook, content_rules):
         await before_notebook()
         raise AssertionError("the policy must stop generation")
 
@@ -918,3 +919,19 @@ async def test_shutdown_stops_the_running_job_before_releasing_it(monkeypatch, k
     worker_id = cog.worker.worker_id if kind == "auto" else cog.worker_id
     assert released == [(kind, worker_id, 1)]
     await asyncio.wait_for(stopped.wait(), 1)
+
+
+async def test_refused_automatic_summary_is_cancelled_silently(caplog):
+    cog, job = make_youtube_fallback_job()
+    cog.summary_service.summarize.side_effect = SummaryRefused("Not allowed.")
+
+    assert not await cog._generate_for_job(job)
+
+    options = cog.summary_service.summarize.await_args.kwargs
+    assert options["content_rules"] is cog.bot.policy.content_rules
+    assert job.status is JobStatus.CANCELLED
+    assert job.last_error == "Not allowed."
+    assert job.claimed_by is None
+    assert not job.delivery_chunks
+    cog._save_item.assert_awaited_once_with(job)
+    assert not [r for r in caplog.records if r.levelname in {"WARNING", "ERROR"}]

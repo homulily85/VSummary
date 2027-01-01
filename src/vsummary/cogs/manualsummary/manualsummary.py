@@ -39,6 +39,7 @@ from vsummary.settings import RuntimeConfig, Settings, runtime_config
 from vsummary.util.discord import DISCORD_MESSAGE_LIMIT, send_limited
 from vsummary.util.generic_media import inspect_generic_media
 from vsummary.util.summarizer import (
+    SummaryRefused,
     get_topic_details,
     get_topic_details_all,
     get_topic_list,
@@ -336,6 +337,7 @@ class ManualSummary(commands.Cog):
         client = self.bot.notebook_client
         options["config"] = self.config
         options["before_notebook"] = partial(self._before_notebook, job)
+        options["content_rules"] = self.bot.policy.content_rules
         if job.operation == ManualSummaryOperation.TOPICS:
             topics = await get_topic_list(client, ref, **options)
             pages = _format_topic_pages(topics)
@@ -471,10 +473,11 @@ class ManualSummary(commands.Cog):
         # The expired login has already been reported once for all jobs.
         if isinstance(exc, (AudioFallbackDisabledError, NotebookLoginExpired)):
             notice = str(exc)
-        elif isinstance(exc, GenerationDeferred):
+        elif isinstance(exc, (GenerationDeferred, SummaryRefused)):
             notice = str(exc)
             logger.info(
-                "Manual summary postponed: %s",
+                "Manual summary %s: %s",
+                "refused" if isinstance(exc, SummaryRefused) else "postponed",
                 exc,
                 extra={"context": {"source": job.source, "video_id": job.video_id}},
             )

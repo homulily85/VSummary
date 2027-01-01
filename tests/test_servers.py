@@ -18,6 +18,7 @@ async def test_single_server_policy_serves_only_the_configured_server():
     assert await policy.auto_summary_channel_id(789) == 123
     assert await policy.auto_summary_channel_id(111) is None
     assert await policy.before_generation(object()) is None
+    assert policy.content_rules is None
 
 
 def test_single_server_policy_requires_a_server():

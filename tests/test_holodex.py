@@ -13,6 +13,7 @@ from vsummary.util.holodex import (
     MalformedHolodexResponse,
     PermanentHolodexError,
     TransientHolodexError,
+    VideoNotFoundError,
 )
 
 CHANNEL_ID = "UCQ0UDLQCjY0rmuxCDE38FGg"
@@ -432,3 +433,46 @@ async def test_non_retryable_client_error_is_permanent(make_client, status, capl
     assert attempts == 1
     assert API_KEY not in str(exc.value)
     assert API_KEY not in caplog.text
+
+
+@pytest.mark.parametrize(("org", "expected"), [("Hololive", "Hololive"), (None, None)])
+async def test_channel_lookups_include_the_organization(make_client, org, expected):
+    channel = {"id": CHANNEL_ID, "name": "Test Channel", "org": org}
+
+    async def handler(request):
+        if "/videos/" in request.url.path:
+            return httpx.Response(200, json={"id": VIDEO_ID, "channel": channel})
+        return httpx.Response(200, json=channel)
+
+    client = make_client(transport=httpx.MockTransport(handler))
+
+    uploader = await client.fetch_video_channel(VIDEO_ID)
+    assert uploader == await client.fetch_channel(CHANNEL_ID)
+    assert (uploader.id, uploader.org) == (CHANNEL_ID, expected)
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "error"),
+    [
+        (404, None, VideoNotFoundError),
+        (403, None, PermanentHolodexError),
+        (503, None, TransientHolodexError),
+        (200, {"id": VIDEO_ID}, MalformedHolodexResponse),
+        (200, {"id": "other", "channel": {}}, MalformedHolodexResponse),
+        (
+            200,
+            {"id": VIDEO_ID, "channel": {"id": "UC1", "name": "A", "org": 1}},
+            MalformedHolodexResponse,
+        ),
+    ],
+)
+async def test_video_channel_lookup_reports_failures(
+    make_client, status, payload, error
+):
+    async def handler(request):
+        return httpx.Response(status, json=payload)
+
+    client = make_client(transport=httpx.MockTransport(handler), retries=0)
+
+    with pytest.raises(error):
+        await client.fetch_video_channel(VIDEO_ID)
