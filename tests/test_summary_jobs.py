@@ -241,8 +241,24 @@ async def test_quota_deferral_saves_only_while_job_is_owned(
     assert query["job_type"] == service.job_type
     assert update["$set"]["next_attempt_at"] == reset
     assert update["$set"]["retry_count"] == 99
+    assert update["$set"]["wait_reason"] == "NotebookLM quota exhausted"
     assert update["$set"]["status"] == JobStatus.QUEUED
     assert update["$set"]["claimed_by"] is None
+
+
+def test_failure_after_a_wait_is_no_longer_reported_as_a_wait(service):
+    from vsummary.services.notebook_login import GenerationDeferred
+    from vsummary.services.summary_retry import source_failure
+
+    job = SummaryJob.model_construct(job_type=service.job_type, video_id="video")
+    source_failure(
+        job, GenerationDeferred("Limit reached", datetime.now(UTC)), service.config
+    )
+    assert (job.wait_reason, job.retry_count) == ("Limit reached", 0)
+
+    source_failure(job, RuntimeError("failed"), service.config)
+
+    assert (job.wait_reason, job.retry_count) == (None, 1)
 
 
 @pytest.mark.asyncio

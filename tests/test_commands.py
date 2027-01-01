@@ -1,7 +1,7 @@
 """Slash commands for summaries, cached results, and queued jobs."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib import metadata
 from types import SimpleNamespace
 from typing import ClassVar
@@ -497,6 +497,64 @@ async def test_detail_command_reports_unarchived_x_space_without_queueing(monkey
     manual_summary.enqueue.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("values", "hours", "expected"),
+    [
+        ({}, 1, "**Queued** — {time}"),
+        ({"retry_count": 1}, 1, "**Retrying (attempt 2 of 5)** — next try {time}"),
+        # A due job waits only for its turn.
+        ({"retry_count": 4}, -1, "**Retrying (attempt 5 of 5)** — {time}"),
+        (
+            {"retry_count": 5, "youtube_audio_fallback": True},
+            -1,
+            "**Retrying with audio** — {time}",
+        ),
+        (
+            {"retry_count": 1, "wait_reason": "Server limit reached"},
+            1,
+            "**Waiting: Server limit reached** — next try {time}",
+        ),
+        ({"wait_reason": "Server limit reached"}, -1, "**Queued** — {time}"),
+        (
+            {"retry_count": 1, "status": JobStatus.GENERATING},
+            -1,
+            "**Generating** — {time}",
+        ),
+        (
+            {"retry_count": 2, "status": JobStatus.READY_TO_DELIVER},
+            -1,
+            "**Ready to deliver** — {time}",
+        ),
+        (
+            {"delivery_retry_count": 1, "status": JobStatus.READY_TO_DELIVER},
+            1,
+            "**Retrying to post (attempt 2 of 5)** — next try {time}",
+        ),
+    ],
+)
+async def test_queue_explains_retries_and_waits(monkeypatch, values, hours, expected):
+    job = make_manual_detail_job()
+    job.title, job.last_error = "Title", "secret details"
+    job.next_attempt_at = datetime.now(UTC) + timedelta(hours=hours)
+    for name, value in values.items():
+        setattr(job, name, value)
+    monkeypatch.setattr(
+        summarizer_module,
+        "SummaryJob",
+        SimpleNamespace(
+            find=lambda _: SimpleNamespace(to_list=AsyncMock(return_value=[job]))
+        ),
+    )
+    interaction = FakeInteraction()
+
+    await Summarizer.queue.callback(Summarizer(make_worker_bot()), interaction)
+
+    [(reply, _)] = interaction.followup.messages
+    time = discord.utils.format_dt(job.next_attempt_at, "S")
+    assert f"> — {expected.format(time=time)} — ID" in reply
+    assert "secret details" not in reply
+
+
 @pytest.mark.asyncio
 async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monkeypatch):
     class QueueModel:
@@ -546,6 +604,9 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
             next_attempt_at=datetime(2026, 9, 19, 11, 45, tzinfo=UTC),
         ),
     ]
+    for job in (*auto_jobs.jobs, *manual_jobs.jobs):
+        job.retry_count = job.delivery_retry_count = 0
+        job.wait_reason = None
     for job in auto_jobs.jobs:
         job.job_type, job.source, job.source_url = "auto", "youtube", None
     for job in manual_jobs.jobs:
@@ -556,14 +617,7 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
     monkeypatch.setattr(summarizer_module, "SummaryJob", auto_jobs)
     interaction = FakeInteraction()
 
-    await Summarizer.queue.callback(
-        Summarizer(
-            SimpleNamespace(
-                video_work=VideoWorkCoordinator(), message_rate_limiter=None
-            )
-        ),
-        interaction,
-    )
+    await Summarizer.queue.callback(Summarizer(make_worker_bot()), interaction)
 
     assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
