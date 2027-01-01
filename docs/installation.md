@@ -12,9 +12,9 @@ numbered steps below cover a local Python installation.
   application.
 - A MongoDB deployment: install it directly, run it with Docker, or use
   MongoDB Atlas.
-- `ffmpeg` on `PATH` when summarizing Twitch VODs, X Spaces, other media URLs,
-  or using the optional YouTube audio fallback. `yt-dlp` is
-  already a Python dependency of this project.
+- Optional: `ffmpeg` on `PATH`, needed only to summarize Twitch VODs, X Spaces, and
+  other media URLs, or to use the YouTube audio fallback. `yt-dlp` is already a
+  Python dependency of this project.
 - A Discord Application with a bot user.
 - A Google account that can use NotebookLM.
 
@@ -32,7 +32,11 @@ Use a MongoDB instance installed directly on the host, a Docker deployment, or
 [MongoDB Atlas](https://www.mongodb.com/atlas). Set `MONGODB_URI` to the
 connection string for the deployment you choose.
 
-### Install `ffmpeg` for audio uploads
+#### `ffmpeg` (optional)
+
+Skip this if you only summarize YouTube videos and leave
+`youtube.yt_dlp_fallback_enabled` off. Without `ffmpeg`, the bot still runs, but
+summaries that need it fail. The Docker image already includes it.
 
 Ubuntu/Debian:
 
@@ -45,6 +49,7 @@ macOS with Homebrew:
 ```bash
 brew install ffmpeg
 ```
+
 ### 3. Create and invite the Discord bot
 
 1. Open the Discord Developer Portal and create or select an Application.
@@ -126,19 +131,30 @@ Other omitted settings use the defaults below.
 | `logging.discord_queue_size` | `1000` | Maximum queued Discord log events. |
 | `logging.discord_min_level` | `"WARNING"` | Discord severity threshold, also subject to the global minimum. |
 
-### 5. Authenticate with NotebookLM
+### 5. Sign in to NotebookLM
 
-VSummary uses `notebooklm-py`, not a NotebookLM API key. Follow the official
-[notebooklm-py installation guide](https://github.com/teng-lin/notebooklm-py/blob/main/docs/installation.md)
-to set up its dependencies and authenticated Google session.
+VSummary uses a Google login through `notebooklm-py`, not a NotebookLM API key. Use a
+separate, throwaway Google account, not your personal one: the saved master token gives
+long-lived access to the account.
 
-Use a separate, throwaway Google account for NotebookLM rather than your
-personal or primary account. Treat the account and its session data as dedicated
-to this bot, and follow the upstream guide for any future authentication changes.
+Install the sign-in browser once, then sign in with the bot's account:
+
+```bash
+uv run playwright install chromium
+uv run notebooklm login --master-token --account bot@example.com
+```
+
+A browser window opens for the sign-in. The command then saves `master_token.json` and the
+first cookies, and the bot uses the token to replace cookies when they expire.
+
+If Google says the browser may not be secure, start your own Chrome with
+`--remote-debugging-port=9222` and a separate `--user-data-dir`, then add
+`--cdp-url http://localhost:9222` to the login command. For other problems, see the
+[notebooklm-py installation guide](https://github.com/teng-lin/notebooklm-py/blob/v0.8.6/docs/installation.md).
 
 If the login stops working while the bot runs, summaries pause and the bot logs an error.
-Set `logging.discord_channel_id` to receive it in Discord. Run `notebooklm login` again,
-or replace `master_token.json` when using Docker. Summaries then resume without a restart.
+Set `logging.discord_channel_id` to receive it in Discord. Run the login command again;
+summaries then resume without a restart.
 
 ### 6. Start the bot
 
@@ -148,21 +164,31 @@ uv run vsummary
 
 ## Run with Docker
 
-### 1. Set up Google authentication
+### 1. Sign in to NotebookLM
 
-Use a Google account dedicated to VSummary and follow the
-[notebooklm-py master-token guide](https://github.com/teng-lin/notebooklm-py/blob/v0.8.6/docs/installation.md#alternative-master-token-auth-no-cookie-file-to-ship-survives-expiry)
-to generate `master_token.json`.
+Use a Google account dedicated to VSummary. This step needs
+[uv](https://docs.astral.sh/uv/) and a display for the browser window, but not the VSummary
+source code.
 
-From the deployment directory on the Docker host, run the following as the user
-who will run the container. Replace `/path/to/master_token.json` with the path to
-the token file on that host.
+From the deployment directory, run the following as the user who will run the container:
 
 ```bash
-install -d -m 700 .notebooklm .notebooklm/profiles .notebooklm/profiles/default logs
-install -m 600 /path/to/master_token.json \
-  .notebooklm/profiles/default/master_token.json
+install -d -m 700 .notebooklm logs
+uvx --from 'notebooklm-py[browser,headless]==0.8.6' playwright install chromium
+NOTEBOOKLM_HOME="$PWD/.notebooklm" uvx --from 'notebooklm-py[browser,headless]==0.8.6' \
+  notebooklm login --master-token --account bot@example.com
 ```
+
+This saves the login in `.notebooklm`, which the container mounts. `uvx` may warn that
+`playwright` comes from a dependency; you can ignore it.
+
+If the Docker host has no display, run these commands on another computer and copy the
+`.notebooklm` directory to the deployment directory. Keep it private and owned by the user
+who will run the container.
+
+If the login stops working later, run the last command again, and copy the directory again
+if needed. The container does not need a restart. If Google blocks the browser, see
+[Sign in to NotebookLM](#5-sign-in-to-notebooklm) above.
 
 ### 2. Pull and start the container
 

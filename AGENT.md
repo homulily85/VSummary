@@ -280,7 +280,7 @@ locked virtual environment is used.
 - NotebookLM access via `notebooklm-py` requires **Google session
   cookies**, not an API key. In practice this means an authenticated
   session/profile must be set up out-of-band via the `notebooklm` CLI
-  (`notebooklm login`) or by supplying `NOTEBOOKLM_AUTH_JSON` /
+  (`notebooklm login --master-token --account EMAIL`) or by supplying `NOTEBOOKLM_AUTH_JSON` /
   `NOTEBOOKLM_HOME` / `NOTEBOOKLM_PROFILE` env vars — see "NotebookLM
   integration" below. Don't invent an API-key-based auth flow.
 

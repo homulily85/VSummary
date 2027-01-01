@@ -77,7 +77,7 @@ async def test_expired_login_pauses_work_and_alerts_once(monkeypatch, caplog, er
     assert client.settings.get_usage.await_count == 2
 
     [alert] = messages(caplog, logging.ERROR)
-    assert "notebooklm login" in alert
+    assert "notebooklm login --master-token --account EMAIL" in alert
     assert "Authentication expired." in alert
     assert "private page" not in caplog.text
 
