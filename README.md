@@ -16,10 +16,6 @@ for a video shared in your server.
   summary.
 - **Follow favourite Vtubers** — track Holodex/YouTube channels and post summaries of
   new streams automatically.
-- **Skip the wait for known videos** — saved summaries are reused instead of generated
-  again.
-- **See what is happening** — failed jobs are tried again, and `/queue` shows when and why
-  a job is waiting.
 
 ## Supported sources
 
@@ -51,13 +47,6 @@ Google account for NotebookLM. Then follow one of these guides:
 
 - [Run with Docker](docs/installation.md#run-with-docker)
 - [Run from source](docs/installation.md#run-from-source)
-
-## Documentation
-
-- [Installation and configuration](docs/installation.md)
-- [Upgrading](docs/upgrading.md)
-- [Slash command reference](docs/commands.md)
-- [System architecture and operations](docs/system.md)
 
 ## Hosted version
 
@@ -94,3 +83,10 @@ VSummary is available under the [PolyForm Noncommercial License 1.0.0](LICENSE.m
 use, change, and share it for free for any noncommercial purpose. For example, you may
 change it to support several servers. You may not use it, or a changed version, to make
 money. This summary does not replace the license.
+
+## Documentation
+
+- [Installation and configuration](docs/installation.md)
+- [Upgrading](docs/upgrading.md)
+- [Slash command reference](docs/commands.md)
+- [System architecture and operations](docs/system.md)
