@@ -7,6 +7,7 @@ ENV UV_PYTHON_DOWNLOADS=never
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-editable --extra docker --no-install-project
+COPY LICENSE.md ./
 COPY src/ ./src/
 RUN uv sync --locked --no-dev --no-editable --extra docker
 

@@ -167,6 +167,8 @@ Notes for agents:
   Filter every command's reads and writes by `interaction.guild_id`. `VideoSummary` is
   shared by all servers. Never add `guild_id` to old records at startup; owners run
   `vsummary-migrate` themselves.
+- If a version needs manual steps, add a section for it to `docs/upgrading.md`.
+  Otherwise, keep its list of versions without extra steps current.
 - Ask `bot.policy` (`servers.py`) anything that depends on the server instead of reading
   `discord_guild_id` or `auto_summary_channel_id` from the configuration. Only
   `SingleServerPolicy` and `vsummary-migrate` use the configured server; `bot.py` also

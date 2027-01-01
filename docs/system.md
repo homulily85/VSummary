@@ -173,7 +173,8 @@ automatically truncated, and coverage and length compliance depend on NotebookLM
 
 Commands only read and change records of the server they are used in. The bot never
 adds `guild_id` to records from before version 1.8.0. Owners run `vsummary-migrate`
-(`migrate.py`) once for that; it also drops the old unique indexes.
+(`migrate.py`) once for that, as [Upgrading](upgrading.md#upgrade-to-180) describes; it
+also drops the old unique indexes.
 
 Automatic jobs normally move through:
 
