@@ -13,9 +13,11 @@ from vsummary.model.channel import (
     ManualSummaryOperation,
     SummaryJob,
 )
+from vsummary.settings import runtime_config
 from vsummary.util.audio import MediaError
 from vsummary.util.discord import send_limited, split_message
 from vsummary.util.permissions import missing_permissions
+from vsummary.util.summarizer import has_saved_result
 from vsummary.util.video import (
     VIDEO_SOURCE_LABELS,
     UnsupportedVideoSource,
@@ -159,6 +161,20 @@ class Summarizer(commands.Cog):
         )
         return True
 
+    async def _must_wait(
+        self, ref: VideoRef, operation: ManualSummaryOperation, topic_index: int | None
+    ) -> bool:
+        """Tell whether a request needs a recording that another job is using.
+
+        Raises:
+            pymongo.errors.PyMongoError: If the cache cannot be read.
+        """
+        if (ref.source, ref.video_id) not in self.bot.video_work.busy_videos():
+            return False
+        return not await has_saved_result(
+            ref, operation, topic_index, config=runtime_config(self.bot.settings)
+        )
+
     async def _confirm_queued(
         self,
         interaction: discord.Interaction,
@@ -224,7 +240,7 @@ class Summarizer(commands.Cog):
                 interaction, video_url_or_id, operation, None
             )
             # Check first, because the worker may start this job before the reply.
-            busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
+            busy = await self._must_wait(ref, operation, None)
             await self.bot.get_cog("ManualSummary").enqueue(
                 guild_id=interaction.guild_id,
                 ref=ref,
@@ -289,7 +305,7 @@ class Summarizer(commands.Cog):
                 interaction, video_url_or_id, operation, job_topic_index
             )
             # Check first, because the worker may start this job before the reply.
-            busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
+            busy = await self._must_wait(ref, operation, job_topic_index)
             await self.bot.get_cog("ManualSummary").enqueue(
                 guild_id=interaction.guild_id,
                 ref=ref,

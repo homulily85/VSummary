@@ -7,7 +7,7 @@ channel.
 
 If another job, such as an automatic summary, is already using the recording, the
 confirmation says so. Your request starts after that job finishes and reuses any saved
-results.
+results. A request whose results are already saved does not wait for other jobs.
 
 If the bot lacks a permission it needs in the channel, `/topics` and `/detail`
 reply privately with the missing permissions and queue nothing. `/detail` without

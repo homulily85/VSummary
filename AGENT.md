@@ -98,7 +98,7 @@ src/vsummary/
 │   │   ├── summarizer.py # /topics, /detail, /queue, /canceljob
 │   │   └── cache.py     # /deletecache
 │   ├── manualsummary/
-│   │   └── manualsummary.py # worker for queued /topics and /detail jobs
+│   │   └── manualsummary.py # workers for new and for saved /topics and /detail results
 │   └── autosummary/
 │       ├── autosummary.py # polling and worker loops, extension setup
 │       ├── commands.py  # channel and ignored-topic commands
@@ -136,6 +136,7 @@ tests/                     # focused files are named after the module they cover
 ├── discord_fakes.py         # interactions, channels, and threads
 ├── summary_fakes.py         # NotebookLM client, documents, and jobs
 ├── test_commands.py         # summary, queue, and cache slash commands
+├── test_saved_summaries.py  # saved results skip slow jobs; needs MONGODB_TEST_URI
 ├── test_start_script.py     # the container start script
 ├── test_startup.py          # startup, server checks, and readiness checks
 ├── test_servers.py          # the single-server policy
@@ -361,7 +362,9 @@ Key points an agent should know before touching `util/summarizer.py`:
   sends to the channel, is public.
 - Both workers claim one job atomically, finish it, then claim the next. Do not claim
   jobs in batches: a waiting job must stay `queued` so it can be cancelled. The manual
-  worker also passes `video_work.busy_videos()` so a busy video does not block others. Keep
+  worker also passes `video_work.busy_videos()` so a busy video does not block others.
+  `SavedSummaries` runs beside it for requests with saved results, and must never start
+  NotebookLM work. Keep
   generation and Discord delivery as separate retryable phases, and preserve
   the persisted summary payload across delivery failures.
 - `/topics`, `/detail` and automatic results are embeds built and sent by

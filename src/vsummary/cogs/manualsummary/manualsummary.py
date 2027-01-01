@@ -3,7 +3,7 @@
 import logging
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -42,6 +42,7 @@ from vsummary.util.summarizer import (
     get_topic_details,
     get_topic_details_all,
     get_topic_list,
+    has_saved_result,
 )
 from vsummary.util.video import VideoRef
 from vsummary.util.video_metadata import (
@@ -49,6 +50,7 @@ from vsummary.util.video_metadata import (
     VideoMetadataError,
     get_video_metadata,
 )
+from vsummary.util.video_work import VideoWorkCoordinator
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
@@ -115,6 +117,11 @@ class ManualSummary(commands.Cog):
     def config(self) -> RuntimeConfig:
         """Effective operational settings for the worker, including runtime defaults."""
         return runtime_config(self.settings)
+
+    @property
+    def video_work(self) -> VideoWorkCoordinator:
+        """Per-video locks that keep two jobs from generating the same video."""
+        return self.bot.video_work
 
     def cog_unload(self):
         """Cancel the manual worker loop when Discord unloads the cog."""
@@ -232,7 +239,7 @@ class ManualSummary(commands.Cog):
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
         """
-        return await self.jobs.claim_next_job(self.bot.video_work.busy_videos())
+        return await self.jobs.claim_next_job(self.video_work.busy_videos())
 
     async def _process(self, job):
         """Advance one manual job under a renewable lease.
@@ -287,7 +294,7 @@ class ManualSummary(commands.Cog):
             build,
             self._fail,
             config=self.config,
-            video_work=self.bot.video_work,
+            video_work=self.video_work,
             prepare=prepare,
         )
         if chunks is None:
@@ -297,6 +304,14 @@ class ManualSummary(commands.Cog):
         self.jobs.mark_generated(job)
         if not await self._save(job):
             job.claimed_by = None
+
+    async def _before_notebook(self, job: SummaryJob) -> None:
+        """Ask the server policy to approve NotebookLM work for a job.
+
+        Raises:
+            GenerationDeferred: If the job must wait.
+        """
+        await self.bot.policy.before_generation(job)
 
     async def _build_chunks(
         self, job: SummaryJob, ref: VideoRef, **options
@@ -320,7 +335,7 @@ class ManualSummary(commands.Cog):
         """
         client = self.bot.notebook_client
         options["config"] = self.config
-        options["before_notebook"] = partial(self.bot.policy.before_generation, job)
+        options["before_notebook"] = partial(self._before_notebook, job)
         if job.operation == ManualSummaryOperation.TOPICS:
             topics = await get_topic_list(client, ref, **options)
             pages = _format_topic_pages(topics)
@@ -540,13 +555,59 @@ class ManualSummary(commands.Cog):
         return await self.jobs.save_owned(job)
 
 
+class SavedSummaries(ManualSummary):
+    """Answer requests whose results are already saved while other videos are summarized.
+
+    This worker never uses NotebookLM, so its jobs are short. ``ManualSummary`` may also
+    take such a job when it is free.
+    """
+
+    @property
+    def video_work(self) -> VideoWorkCoordinator:
+        """Separate locks, because reading saved results need not wait for the video."""
+        return self._video_work
+
+    def __init__(self, bot: "Bot", **options):
+        """Configure the worker like ``ManualSummary``, with its own identity."""
+        self._video_work = VideoWorkCoordinator()
+        super().__init__(bot, **options)
+
+    async def _claim_next_job(self):
+        """Claim the longest-due queued job whose result is saved.
+
+        Raises:
+            pymongo.errors.PyMongoError: If a job or the cache cannot be read, or the
+                claim fails.
+        """
+        return await self.jobs.claim_queued_job(self._has_saved_result)
+
+    async def _has_saved_result(self, job: SummaryJob) -> bool:
+        """Tell whether the cache has everything a job needs."""
+        ref = VideoRef(source=job.source, video_id=job.video_id, url=job.source_url)
+        return await has_saved_result(
+            ref, job.operation, job.topic_index, config=self.config
+        )
+
+    async def _before_notebook(self, job: SummaryJob) -> None:
+        """Return a job to the queue if its saved result was deleted meanwhile.
+
+        Raises:
+            GenerationDeferred: Always.
+        """
+        raise GenerationDeferred(
+            "The saved result was deleted",
+            datetime.now(UTC) + timedelta(seconds=10),
+        )
+
+
 async def setup(bot):
-    """Register and start the durable manual-summary cog.
+    """Register and start the workers for new and for saved summaries.
 
     Args:
-        bot: Discord bot receiving the worker cog.
+        bot: Discord bot receiving the worker cogs.
 
     Raises:
-        discord.ClientException: If the cog is already registered.
+        discord.ClientException: If a cog is already registered.
     """
     await bot.add_cog(ManualSummary(bot))
+    await bot.add_cog(SavedSummaries(bot))
