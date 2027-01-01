@@ -50,9 +50,10 @@ Google account for NotebookLM. Then follow one of these guides:
 
 ## Hosted version
 
-If you don't want to run the bot yourself,
-[invite the hosted version](https://discord.com/oauth2/authorize?client_id=1588594040406937673).
-You need the **Manage Server** permission.
+**[Hosting the bot yourself](#host-it-yourself) is recommended**, because the hosted
+version has several limitations. If you can't run your own, [invite the
+hosted version](https://discord.com/oauth2/authorize?client_id=1588594040406937673). You
+need the **Manage Server** permission.
 
 To get automatic summaries, choose a channel with `/setsummarychannel`, then follow a
 Hololive channel with `/addchannel`.
@@ -75,14 +76,10 @@ It has these limitations:
   summaries.
 - **Servers only:** it does not work in direct messages.
 
-To avoid these limits, [host it yourself](#host-it-yourself).
-
 ## License
 
 VSummary is available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may
-use, change, and share it for free for any noncommercial purpose. For example, you may
-change it to support several servers. You may not use it, or a changed version, to make
-money. This summary does not replace the license.
+use, change, and share it for free for any noncommercial purpose.
 
 ## Documentation
 
