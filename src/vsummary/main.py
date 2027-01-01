@@ -2,14 +2,15 @@
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from contextlib import AsyncExitStack
 
-from beanie import init_beanie
+from beanie import Document, init_beanie
 from dotenv import load_dotenv
 from notebooklm import NotebookLMClient
 from pymongo import AsyncMongoClient
 
-from vsummary.bot import Bot
+from vsummary.bot import DEFAULT_EXTENSIONS, Bot
 from vsummary.logging import LoggingConfigurationError, configure_logging
 from vsummary.model.channel import (
     AutoSummaryTopicPolicy,
@@ -17,39 +18,35 @@ from vsummary.model.channel import (
     SummaryJob,
 )
 from vsummary.model.video import VideoSummary
+from vsummary.servers import ServerPolicy, SingleServerPolicy
 from vsummary.settings import Settings, SettingsError, load_settings
 from vsummary.util.holodex import HolodexClient
 
 logger = logging.getLogger(__name__)
 
 
-async def async_main(settings: Settings | None = None):
-    """Configure and run the Discord bot until it exits.
-
-    Load dotenv, configure logging, and open the Holodex, MongoDB, and NotebookLM
-    clients. Close the bot and its external connections at shutdown.
+async def run_bot(
+    settings: Settings,
+    *,
+    policy: ServerPolicy,
+    extensions: Sequence[str] = DEFAULT_EXTENSIONS,
+    extra_models: Sequence[type[Document]] = (),
+) -> None:
+    """Open the external services, run the bot, and close everything at shutdown.
 
     Args:
-        settings: Validated settings to use. When omitted, load them from the
-            environment and the default TOML file.
+        settings: Validated credentials and operational settings.
+        policy: Decides which servers the bot serves and how.
+        extensions: Modules that provide the commands and workers.
+        extra_models: Beanie documents to register besides the built-in ones.
 
     Raises:
-        SystemExit: If settings, logging configuration, or Holodex setup fails, or the
-            configured Discord server cannot be reached.
+        SystemExit: If logging configuration or Holodex setup fails, or the configured
+            Discord server cannot be reached.
         pymongo.errors.PyMongoError: If MongoDB initialization fails.
         discord.LoginFailure: If Discord rejects the configured token.
         notebooklm.AuthError: If the stored NotebookLM session cannot authenticate.
     """
-    load_dotenv()
-    if settings is None:
-        try:
-            settings = load_settings(load_dotenv_file=False)
-        except SettingsError as exc:
-            logger.error(str(exc))
-            raise SystemExit(1) from exc
-    if settings.discord_guild_id is None:
-        logger.error("discord.guild_id is required in config.toml")
-        raise SystemExit(1)
     try:
         discord_log_handler = configure_logging(settings)
     except LoggingConfigurationError as exc:
@@ -74,6 +71,7 @@ async def async_main(settings: Settings | None = None):
                 AutoSummaryTopicPolicy,
                 SummaryJob,
                 VideoSummary,
+                *extra_models,
             ],
         )
         logger.info("Connected to MongoDB!")
@@ -86,6 +84,8 @@ async def async_main(settings: Settings | None = None):
             settings=settings,
             holodex=holodex,
             discord_log_handler=discord_log_handler,
+            policy=policy,
+            extensions=extensions,
         )
         services.push_async_callback(bot.close)
         logger.info("Bot is connecting...")
@@ -94,6 +94,35 @@ async def async_main(settings: Settings | None = None):
         except SettingsError as exc:
             logger.error("Application startup aborted: %s", exc)
             raise SystemExit(1) from exc
+
+
+async def async_main(settings: Settings | None = None):
+    """Load the settings and run the bot for the configured server until it exits.
+
+    Args:
+        settings: Validated settings to use. When omitted, load them from the
+            environment and the default TOML file.
+
+    Raises:
+        SystemExit: If settings, logging configuration, or Holodex setup fails, or the
+            configured Discord server cannot be reached.
+        pymongo.errors.PyMongoError: If MongoDB initialization fails.
+        discord.LoginFailure: If Discord rejects the configured token.
+        notebooklm.AuthError: If the stored NotebookLM session cannot authenticate.
+    """
+    load_dotenv()
+    if settings is None:
+        try:
+            settings = load_settings(load_dotenv_file=False)
+        except SettingsError as exc:
+            logger.error(str(exc))
+            raise SystemExit(1) from exc
+    try:
+        policy = SingleServerPolicy(settings)
+    except SettingsError as exc:
+        logger.error(str(exc))
+        raise SystemExit(1) from exc
+    await run_bot(settings, policy=policy)
 
 
 def main():

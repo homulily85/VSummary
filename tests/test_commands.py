@@ -26,11 +26,13 @@ from summary_fakes import (
 )
 from workers import make_worker_bot
 
+import vsummary.cogs.summarizer.cache as cache_module
 import vsummary.cogs.summarizer.summarizer as summarizer_module
 import vsummary.util.summarizer as summarizer_util
 from vsummary.bot import Bot
 from vsummary.cogs.autosummary.commands import AutosummaryCommands
-from vsummary.cogs.summarizer.summarizer import Summarizer
+from vsummary.cogs.summarizer.cache import SummaryCache
+from vsummary.cogs.summarizer.summarizer import RequestRefused, Summarizer
 from vsummary.model.channel import (
     JobStatus,
     ManualSummaryOperation,
@@ -64,7 +66,7 @@ def fake_cache_collection(monkeypatch):
 
 
 def test_deletecache_command_has_one_required_argument_and_existing_access_model():
-    command = Summarizer.deletecache
+    command = SummaryCache.deletecache
     assert command.name == "deletecache"
     assert [
         (parameter.display_name, parameter.required) for parameter in command.parameters
@@ -99,14 +101,12 @@ async def test_deletecache_normalizes_direct_references_without_availability_che
     resolver = AsyncMock(
         side_effect=AssertionError("direct references must not need remote resolution")
     )
-    monkeypatch.setattr(
-        summarizer_module, "delete_cached_summary", delete, raising=False
-    )
+    monkeypatch.setattr(cache_module, "delete_cached_summary", delete, raising=False)
     monkeypatch.setattr(summarizer_module, "resolve_parsed_x_space", resolver)
     bot = make_worker_bot(notebook_client=FakeNotebookClient(), get_cog=AsyncMock())
     interaction = FakeInteraction()
 
-    await Summarizer.deletecache.callback(Summarizer(bot), interaction, video)
+    await SummaryCache.deletecache.callback(SummaryCache(bot), interaction, video)
 
     delete.assert_awaited_once_with(expected)
     resolver.assert_not_awaited()
@@ -127,7 +127,7 @@ async def test_deletecache_reports_count_or_missing_cache_through_rate_limiter(
     monkeypatch, count
 ):
     monkeypatch.setattr(
-        summarizer_module,
+        cache_module,
         "delete_cached_summary",
         AsyncMock(return_value=count),
         raising=False,
@@ -139,7 +139,7 @@ async def test_deletecache_reports_count_or_missing_cache_through_rate_limiter(
     limiter = SimpleNamespace(send=AsyncMock(side_effect=send))
     bot = make_worker_bot(message_rate_limiter=limiter)
     interaction = FakeInteraction()
-    await Summarizer.deletecache.callback(Summarizer(bot), interaction, VIDEO_ID)
+    await SummaryCache.deletecache.callback(SummaryCache(bot), interaction, VIDEO_ID)
 
     message = (
         "No cached summary found for this video."
@@ -168,14 +168,12 @@ async def test_deletecache_resolves_x_posts_using_existing_media_fallback(
         )
     delete = AsyncMock(return_value=1)
     monkeypatch.setattr(summarizer_module, "resolve_parsed_x_space", resolver)
-    monkeypatch.setattr(
-        summarizer_module, "delete_cached_summary", delete, raising=False
-    )
+    monkeypatch.setattr(cache_module, "delete_cached_summary", delete, raising=False)
 
-    parser = Mock(wraps=summarizer_module.parse_x_space_input)
-    monkeypatch.setattr(summarizer_module, "parse_x_space_input", parser)
-    await Summarizer.deletecache.callback(
-        Summarizer(
+    parser = Mock(wraps=cache_module.parse_x_space_input)
+    monkeypatch.setattr(cache_module, "parse_x_space_input", parser)
+    await SummaryCache.deletecache.callback(
+        SummaryCache(
             SimpleNamespace(
                 video_work=VideoWorkCoordinator(), message_rate_limiter=None
             )
@@ -185,7 +183,7 @@ async def test_deletecache_resolves_x_posts_using_existing_media_fallback(
     )
     parser.assert_called_once()
 
-    resolver.assert_awaited_once_with(summarizer_module.parse_x_space_input(value))
+    resolver.assert_awaited_once_with(cache_module.parse_x_space_input(value))
     delete.assert_awaited_once_with(
         space_ref if contains_space else parse_non_space_video_source(value)
     )
@@ -202,13 +200,11 @@ async def test_deletecache_requests_direct_space_url_when_post_cannot_be_resolve
     )
     delete = AsyncMock()
     monkeypatch.setattr(summarizer_module, "resolve_parsed_x_space", resolver)
-    monkeypatch.setattr(
-        summarizer_module, "delete_cached_summary", delete, raising=False
-    )
+    monkeypatch.setattr(cache_module, "delete_cached_summary", delete, raising=False)
     interaction = FakeInteraction()
 
-    await Summarizer.deletecache.callback(
-        Summarizer(
+    await SummaryCache.deletecache.callback(
+        SummaryCache(
             SimpleNamespace(
                 video_work=VideoWorkCoordinator(), message_rate_limiter=None
             )
@@ -228,13 +224,11 @@ async def test_deletecache_rejects_invalid_references_without_deleting(
     monkeypatch, video
 ):
     delete = AsyncMock()
-    monkeypatch.setattr(
-        summarizer_module, "delete_cached_summary", delete, raising=False
-    )
+    monkeypatch.setattr(cache_module, "delete_cached_summary", delete, raising=False)
     interaction = FakeInteraction()
 
-    await Summarizer.deletecache.callback(
-        Summarizer(
+    await SummaryCache.deletecache.callback(
+        SummaryCache(
             SimpleNamespace(
                 video_work=VideoWorkCoordinator(), message_rate_limiter=None
             )
@@ -258,7 +252,7 @@ async def test_deletecache_reports_database_failure_and_releases_lock(
     bot = make_worker_bot()
     interaction = FakeInteraction()
 
-    await Summarizer.deletecache.callback(Summarizer(bot), interaction, VIDEO_ID)
+    await SummaryCache.deletecache.callback(SummaryCache(bot), interaction, VIDEO_ID)
 
     assert interaction.followup.messages == [
         ("Could not delete the cached summary. Please try again.", {"ephemeral": True})
@@ -305,7 +299,7 @@ async def test_deletecache_waits_for_generation_and_preserves_jobs_and_delivery(
     generation = asyncio.create_task(automatic._generate_for_job(job))
     await started.wait()
     deletion = asyncio.create_task(
-        Summarizer.deletecache.callback(Summarizer(bot), interaction, VIDEO_ID)
+        SummaryCache.deletecache.callback(SummaryCache(bot), interaction, VIDEO_ID)
     )
     await asyncio.sleep(0)
 
@@ -457,7 +451,7 @@ async def test_topics_command_resolves_an_archived_x_space_before_enqueueing(
 
     await Summarizer.topics.callback(cog, interaction, value)
 
-    resolver.assert_awaited_once_with(summarizer_module.parse_x_space_input(value))
+    resolver.assert_awaited_once_with(cache_module.parse_x_space_input(value))
     assert interaction.response.deferred == [{"thinking": True, "ephemeral": True}]
     assert interaction.followup.messages == [
         ("X Space topics are queued and will be posted here.", {"ephemeral": True}),
@@ -790,7 +784,11 @@ async def test_version_command_reports_installed_package_version(monkeypatch):
     holodex = SimpleNamespace(aclose=AsyncMock())
     interaction = FakeInteraction()
 
-    async with Bot(notebook_client=object(), holodex=holodex) as bot:
+    async with Bot(
+        notebook_client=object(),
+        settings=RuntimeConfig(discord_guild_id=789),
+        holodex=holodex,
+    ) as bot:
         await bot.load_extension("vsummary.cogs.misc.version")
         command = bot.tree.get_command("version")
         assert command is not None
@@ -859,6 +857,7 @@ def test_management_commands_default_to_server_managers():
     commands = [
         *AutosummaryCommands.__cog_app_commands__,
         *Summarizer.__cog_app_commands__,
+        *SummaryCache.__cog_app_commands__,
     ]
     restricted = {c.name for c in commands if c.default_permissions is not None}
 
@@ -907,3 +906,35 @@ async def test_queued_reply_explains_a_wait_for_a_busy_video(command, reply, bus
             "finishes."
         )
     assert interaction.followup.messages == [(reply, {"ephemeral": True})]
+
+
+@pytest.mark.parametrize(
+    ("command", "arguments", "expected"),
+    [
+        ("topics", (), (ManualSummaryOperation.TOPICS, None)),
+        ("detail", (), (ManualSummaryOperation.DETAIL_ALL, None)),
+        ("detail", (3,), (ManualSummaryOperation.DETAIL_ONE, 2)),
+    ],
+)
+async def test_subclass_can_refuse_a_request_before_it_is_queued(
+    command, arguments, expected
+):
+    requests = []
+
+    class Restricted(Summarizer):
+        async def prepare_request(self, interaction, value, operation, topic_index):
+            requests.append((value, operation, topic_index))
+            raise RequestRefused("This server has no summaries left.")
+
+    manual_summary = SimpleNamespace(enqueue=AsyncMock())
+    cog = Restricted(make_worker_bot(get_cog=lambda _: manual_summary))
+    interaction = FakeInteraction()
+    registered = next(c for c in cog.get_app_commands() if c.name == command)
+
+    await registered.callback(cog, interaction, VIDEO_ID, *arguments)
+
+    assert requests == [(VIDEO_ID, *expected)]
+    manual_summary.enqueue.assert_not_awaited()
+    assert interaction.followup.messages == [
+        ("This server has no summaries left.", {"ephemeral": True})
+    ]

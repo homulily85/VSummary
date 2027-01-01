@@ -36,6 +36,9 @@ async def test_bot_setup_loads_all_cogs_and_syncs_commands_to_one_server(monkeyp
     async def sync(*, guild=None):
         names = [command.name for command in bot.tree.get_commands(guild=guild)]
         synced.append((guild and guild.id, names))
+        for command in bot.tree.get_commands(guild=guild):
+            payload = command.to_dict(bot.tree)
+            assert payload["contexts"] is payload["integration_types"] is None
 
     bot.tree.add_command(
         discord.app_commands.Command(
@@ -52,6 +55,7 @@ async def test_bot_setup_loads_all_cogs_and_syncs_commands_to_one_server(monkeyp
         "vsummary.cogs.misc.quota",
         "vsummary.cogs.manualsummary.manualsummary",
         "vsummary.cogs.summarizer.summarizer",
+        "vsummary.cogs.summarizer.cache",
         "vsummary.cogs.autosummary.autosummary",
     ]
     # The empty global sync removes commands registered by earlier versions.
@@ -62,7 +66,11 @@ async def test_bot_setup_loads_all_cogs_and_syncs_commands_to_one_server(monkeyp
 @pytest.mark.asyncio
 async def test_bot_reuses_holodex_managed_by_startup():
     holodex = SimpleNamespace(aclose=AsyncMock())
-    bot = Bot(notebook_client=object(), holodex=holodex)
+    bot = Bot(
+        notebook_client=object(),
+        settings=RuntimeConfig(discord_guild_id=789),
+        holodex=holodex,
+    )
     try:
         assert bot.holodex is holodex
         assert bot.summary_service.client is bot.notebook_client
@@ -312,23 +320,71 @@ async def test_bot_setup_explains_an_unreachable_server(monkeypatch, error_type)
     await bot.close()
 
 
-@pytest.mark.asyncio
-async def test_bot_setup_requires_a_server(monkeypatch):
-    bot = make_bot(discord_guild_id=None)
+def test_bot_requires_a_server():
+    with pytest.raises(SettingsError, match="discord.guild_id is required"):
+        make_bot(discord_guild_id=None)
+
+
+class ManyServers:
+    """Serve servers 1 and 2, as a bot for several servers would."""
+
+    guild_id = None
+
+    def serves(self, guild_id):
+        return guild_id in {1, 2}
+
+
+def make_shared_bot(**options):
+    return Bot(
+        notebook_client=object(),
+        settings=RuntimeConfig(),
+        holodex=SimpleNamespace(aclose=AsyncMock()),
+        policy=ManyServers(),
+        **options,
+    )
+
+
+async def test_bot_for_many_servers_registers_server_only_commands(monkeypatch):
+    bot = make_shared_bot(extensions=("custom.extension",))
+    bot.tree.add_command(
+        discord.app_commands.Command(
+            name="sample", description="Sample", callback=sample_command
+        )
+    )
     monkeypatch.setattr(bot, "load_extension", AsyncMock())
     monkeypatch.setattr(bot.tree, "sync", AsyncMock())
 
-    with pytest.raises(SettingsError, match="discord.guild_id is required"):
-        await bot.setup_hook()
+    await bot.setup_hook()
 
-    bot.tree.sync.assert_not_awaited()
+    bot.load_extension.assert_awaited_once_with("custom.extension")
+    bot.tree.sync.assert_awaited_once_with()
+    [command] = bot.tree.get_commands()
+    payload = command.to_dict(bot.tree)
+    # Discord numbers both the server context and the server install as 0.
+    assert payload["contexts"] == payload["integration_types"] == [0]
+    await bot.close()
+
+
+async def test_bot_for_many_servers_stays_only_where_it_is_allowed(monkeypatch):
+    served, other = make_guild(1), make_guild(3)
+    monkeypatch.setattr(Bot, "guilds", [served, other])
+    bot = make_shared_bot()
+
+    await bot.on_ready()
+
+    served.leave.assert_not_awaited()
+    other.leave.assert_awaited_once()
+    for guild_id, allowed in ((1, True), (2, True), (3, False), (None, False)):
+        interaction = FakeInteraction()
+        interaction.guild_id = guild_id
+        assert await bot.tree.interaction_check(interaction) is allowed
     await bot.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("guild_id", "configured", "allowed"),
-    [(789, 789, True), (111, 789, False), (None, 789, False), (None, None, False)],
+    [(789, 789, True), (111, 789, False), (None, 789, False)],
 )
 async def test_commands_only_run_in_the_configured_server(
     guild_id, configured, allowed
@@ -411,3 +467,36 @@ async def test_bot_connects_without_reading_messages(caplog):
         assert not intents.messages
         assert not (intents.message_content or intents.members or intents.presences)
     assert "message content intent" not in caplog.text
+
+
+async def test_run_bot_uses_the_given_policy_extensions_and_models(monkeypatch):
+    @asynccontextmanager
+    async def notebook_session(**_):
+        yield object()
+
+    bot = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+    make_bot = Mock(return_value=bot)
+    initialize = AsyncMock()
+    client = Mock(close=AsyncMock())
+    client.__getitem__ = Mock()
+    monkeypatch.setattr(main_module, "configure_logging", lambda _: None)
+    monkeypatch.setattr(main_module, "AsyncMongoClient", lambda *_, **__: client)
+    monkeypatch.setattr(main_module, "init_beanie", initialize)
+    monkeypatch.setattr(
+        main_module, "NotebookLMClient", SimpleNamespace(from_storage=notebook_session)
+    )
+    monkeypatch.setattr(main_module, "Bot", make_bot)
+    policy, model = ManyServers(), object()
+    settings = Settings(
+        discord_token="token", mongodb_uri="mongodb://localhost", holodex_api_key="key"
+    )
+
+    await main_module.run_bot(
+        settings, policy=policy, extensions=("custom",), extra_models=[model]
+    )
+
+    assert make_bot.call_args.kwargs["policy"] is policy
+    assert make_bot.call_args.kwargs["extensions"] == ("custom",)
+    models = initialize.await_args.kwargs["document_models"]
+    assert main_module.SummaryJob in models
+    assert models[-1] is model
