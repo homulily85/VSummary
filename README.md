@@ -44,6 +44,8 @@ automatic summaries go to the channel set with `discord.auto_summary_channel_id`
 
 - **Summaries can be wrong or incomplete.** They're AI-generated, so check important
   details against the video.
+- **Newer names can be wrong.** The bot may misidentify names that first appeared after
+  2025, such as those of new Vtubers. This may be fixed in a future release.
 
 ## Host it yourself
 
