@@ -8,34 +8,6 @@ into topic lists and detailed, readable summaries right in Discord.
 Follow your favourite Vtuber channels for automatic recaps, or request a summary
 for a video shared in your server.
 
-## Choose a version
-
-| | Hosted bot | Self-hosted bot |
-| --- | --- | --- |
-| Setup | Invite it to your server | Run it yourself with Docker or Python |
-| Servers | Any server | One server for each bot |
-| Sources | YouTube videos from Hololive channels | Every source [listed below](#supported-sources) |
-| Limits | 5 new summaries per server in any 24 hours, and 3 followed channels | The quota of your own NotebookLM account |
-
-### Use the hosted bot
-
-1. [Invite the bot](https://discord.com/oauth2/authorize?client_id=1588594040406937673).
-   You need the **Manage Server** permission.
-2. Try `/topics` or `/detail` with a video from a Hololive channel.
-3. For automatic summaries, choose a channel with `/setsummarychannel`, then follow a
-   Hololive channel with `/addchannel`.
-
-The hosted bot does not summarize song covers, original songs, or members-only videos. It
-aims to leave out anything that the streamer asks viewers not to clip.
-
-### Host it yourself
-
-You need a Discord application, a MongoDB database, a Holodex API key, and a separate
-Google account for NotebookLM. Then follow one of these guides:
-
-- [Run with Docker](docs/installation.md#run-with-docker)
-- [Run from source](docs/installation.md#run-from-source)
-
 ## Features
 
 - **Catch up on streams faster** — get a topic list or a detailed explanation of a
@@ -50,8 +22,6 @@ Google account for NotebookLM. Then follow one of these guides:
   a job is waiting.
 
 ## Supported sources
-
-The self-hosted bot accepts all of these. The hosted bot accepts only YouTube.
 
 | Source | Accepted input | Notes |
 | --- | --- | --- |
@@ -71,14 +41,56 @@ For automatic summaries, follow a Vtuber's channel with `/addchannel`. The bot l
 finished streams every 30 minutes and waits about 2 hours after a stream ends, so that its
 transcript is ready.
 
-A self-hosted bot serves one server, set with `discord.guild_id` in `config.toml`. Its
+Each bot serves one server, set with `discord.guild_id` in `config.toml`. Its
 automatic summaries go to the channel set with `discord.auto_summary_channel_id`.
 
-## Documentation
+## Host it yourself
 
-These pages describe the self-hosted bot:
+You need a Discord application, a MongoDB database, a Holodex API key, and a separate
+Google account for NotebookLM. Then follow one of these guides:
+
+- [Run with Docker](docs/installation.md#run-with-docker)
+- [Run from source](docs/installation.md#run-from-source)
+
+## Documentation
 
 - [Installation and configuration](docs/installation.md)
 - [Upgrading](docs/upgrading.md)
 - [Slash command reference](docs/commands.md)
 - [System architecture and operations](docs/system.md)
+
+## Hosted version
+
+If you don't want to run the bot yourself,
+[invite the hosted version](https://discord.com/oauth2/authorize?client_id=1588594040406937673).
+You need the **Manage Server** permission.
+
+To get automatic summaries, choose a channel with `/setsummarychannel`, then follow a
+Hololive channel with `/addchannel`.
+
+It has these limitations:
+
+- **Hololive only:** it accepts only YouTube videos uploaded by Hololive channels. Twitch,
+  X Spaces, and other sources do not work.
+- **Excluded videos:** it does not summarize song covers, original songs, members-only
+  videos, or streams that its owner has blocked.
+- **No-clipping requests:** it aims to leave out anything that the streamer asks viewers
+  not to clip, so a summary can be incomplete or refused. It can also miss a request.
+- **5 new summaries per server in any 24 hours**, shared by commands and automatic
+  summaries. Summaries that are already saved do not count.
+- **Automatic summaries over the limit wait**, and are cancelled after 3 days.
+- **3 followed channels per server.**
+- **Shared capacity:** every server uses the same NotebookLM account, so summaries can be
+  slow or paused when it is busy.
+- **No custom settings:** servers cannot change the summary language or delete saved
+  summaries.
+- **Servers only:** it does not work in direct messages.
+
+To avoid these limits, [host it yourself](#host-it-yourself).
+
+## License
+
+VSummary is available under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). You may
+use, change, and share it for free for any noncommercial purpose. For example, you may
+change it to support several servers. You may not use it, or a changed version, to make
+money. This summary does not replace the license.
