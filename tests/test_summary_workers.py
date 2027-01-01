@@ -33,6 +33,7 @@ from vsummary.model.channel import (
     JobStatus,
 )
 from vsummary.model.video import Topic
+from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.settings import RuntimeConfig
 from vsummary.util.summarizer import (
     NotebookLMSummaryService,
@@ -608,6 +609,25 @@ async def test_workers_classify_and_log_generation_errors(
             if operation == "automatic"
             else "Could not summarize the requested media: x"
         )
+
+
+async def test_postponed_manual_job_is_not_logged_as_an_error(caplog):
+    caplog.set_level(logging.INFO)
+    retry_at = datetime.now(UTC) + timedelta(hours=3)
+    cog, job = make_worker_job(FakeNotebookClient(), RuntimeConfig(), "all")
+    cog.bot.policy.before_generation = AsyncMock(
+        side_effect=GenerationDeferred("server limit reached", retry_at)
+    )
+
+    await cog._generate(job)
+
+    assert job.status is JobStatus.QUEUED
+    assert job.next_attempt_at == retry_at
+    assert job.retry_count == 0
+    [record] = [r for r in caplog.records if "postponed" in r.getMessage()]
+    assert record.levelno == logging.INFO
+    assert record.exc_info is None
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.parametrize("operation", ["automatic", "all"])

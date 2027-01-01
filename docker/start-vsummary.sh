@@ -27,4 +27,8 @@ if [ ! -e "$profile_dir/storage_state.json" ]; then
     fi
 fi
 
-exec vsummary
+# Another image can reuse these checks for its own command.
+if [ "$#" -eq 0 ]; then
+    set -- vsummary
+fi
+exec "$@"

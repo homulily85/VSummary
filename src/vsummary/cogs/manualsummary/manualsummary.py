@@ -15,7 +15,10 @@ from vsummary.model.channel import (
     SummaryJob,
 )
 from vsummary.model.video import Topic
-from vsummary.services.notebook_login import NotebookLoginExpired
+from vsummary.services.notebook_login import (
+    GenerationDeferred,
+    NotebookLoginExpired,
+)
 from vsummary.services.result_cards import (
     escape_display_text,
     format_detail_chunks,
@@ -453,6 +456,13 @@ class ManualSummary(commands.Cog):
         # The expired login has already been reported once for all jobs.
         if isinstance(exc, (AudioFallbackDisabledError, NotebookLoginExpired)):
             notice = str(exc)
+        elif isinstance(exc, GenerationDeferred):
+            notice = str(exc)
+            logger.info(
+                "Manual summary postponed: %s",
+                exc,
+                extra={"context": {"source": job.source, "video_id": job.video_id}},
+            )
         else:
             notice = f"Could not summarize the requested media: {str(exc)[:1500]}"
             logger.error(

@@ -48,6 +48,9 @@ off. Another Python program can install this package and call `main.run_bot` wit
 - `extensions`: the modules to load instead of `bot.DEFAULT_EXTENSIONS`.
 - `extra_models`: additional Beanie documents.
 
+The image's `start-vsummary` script checks the NotebookLM login, then runs its arguments
+or, without any, `vsummary`.
+
 `ServerPolicy.before_generation` runs only when a result is not cached, after the
 NotebookLM account check and before a notebook is created. Raising
 `GenerationDeferred` postpones the job without using a retry. Retries can call it again
