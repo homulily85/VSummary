@@ -196,6 +196,12 @@ due longest runs next. The manual worker skips requests for a video that is in u
 example by an automatic summary, and checks them again every ten seconds. The automatic
 worker waits for a busy video instead, because its next poll can be 30 minutes away.
 
+A second manual worker, `SavedSummaries`, runs at the same time and takes only requests
+whose results are already in the cache. They are therefore posted while the first worker
+summarizes another video, or adds details to the same one. It never uses NotebookLM: if a
+saved result is deleted after the claim, the job returns to the queue. Automatic jobs
+still run one at a time, including those with saved results.
+
 Each automatic poll starts the automatic worker after checking Holodex, unless the worker
 is still running. A slow summary therefore does not delay later Holodex checks, and a
 running worker also picks up the jobs they queue.

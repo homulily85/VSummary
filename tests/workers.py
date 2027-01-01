@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from vsummary.cogs.autosummary.worker import AutoSummaryWorker
-from vsummary.cogs.manualsummary.manualsummary import ManualSummary
+from vsummary.cogs.manualsummary.manualsummary import ManualSummary, SavedSummaries
 from vsummary.util.video_work import VideoWorkCoordinator
 
 
@@ -47,6 +47,11 @@ def make_auto_worker(bot=None, *, worker_id="worker", **services):
 def make_manual_worker(bot=None, *, worker_id="worker", **services):
     """Build an idle manual worker from a bot, or from ``make_worker_bot`` options."""
     return _make_worker(ManualSummary, bot, worker_id, services, start_worker=False)
+
+
+def make_saved_worker(bot=None, *, worker_id="saved-worker", **services):
+    """Build an idle worker for requests whose results are already saved."""
+    return _make_worker(SavedSummaries, bot, worker_id, services, start_worker=False)
 
 
 def _make_worker(worker_type, bot, worker_id, services, **options):

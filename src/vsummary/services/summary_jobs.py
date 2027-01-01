@@ -126,6 +126,59 @@ class SummaryJobService:
                     )
         return None
 
+    async def claim_queued_job(
+        self, accepts: Callable[[SummaryJob], Awaitable[bool]]
+    ) -> SummaryJob | None:
+        """Claim the longest-due queued job that meets a condition.
+
+        Leave every other job queued, including records that cannot be read, which
+        ``claim_next_job`` reports.
+
+        Args:
+            accepts: Decides whether this worker should run a job.
+
+        Returns:
+            Claimed job in its generation phase, or ``None`` if no due job qualifies.
+
+        Raises:
+            pymongo.errors.PyMongoError: If a MongoDB operation fails. Exceptions from
+                the condition also propagate.
+        """
+        collection = SummaryJob.get_pymongo_collection()
+        query = {
+            "job_type": self.job_type,
+            "status": JobStatus.QUEUED.value,
+            "next_attempt_at": {"$lte": datetime.now(UTC)},
+        }
+        order = [("next_attempt_at", 1), ("_id", 1)]
+        for record in await collection.find(query, sort=order).to_list():
+            try:
+                job = SummaryJob.model_validate(record)
+            except ValidationError:
+                continue
+            if not await accepts(job):
+                continue
+            # Another worker or a cancellation may have been faster.
+            claimed = await collection.find_one_and_update(
+                {"_id": job.id, **query},
+                self._claim_update(JobStatus.GENERATING, datetime.now(UTC)),
+                return_document=ReturnDocument.AFTER,
+            )
+            if claimed is not None:
+                return SummaryJob.model_validate(claimed)
+        return None
+
+    def _claim_update(self, active: JobStatus, now: datetime) -> dict[str, object]:
+        """Build the update that leases a job to this worker in an active phase."""
+        return {
+            "$set": {
+                "status": active.value,
+                "claimed_by": self.worker_id,
+                "claimed_at": now,
+                "lease_expires_at": now + _JOB_LEASE_DURATION,
+            }
+        }
+
     async def _claim_record(
         self,
         waiting: JobStatus,
@@ -171,14 +224,7 @@ class SummaryJobService:
             ]
         return await SummaryJob.get_pymongo_collection().find_one_and_update(
             query,
-            {
-                "$set": {
-                    "status": active.value,
-                    "claimed_by": self.worker_id,
-                    "claimed_at": now,
-                    "lease_expires_at": now + _JOB_LEASE_DURATION,
-                }
-            },
+            self._claim_update(active, now),
             sort=[("next_attempt_at", 1), ("_id", 1)],
             return_document=ReturnDocument.AFTER,
         )

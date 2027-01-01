@@ -12,6 +12,7 @@ from notebooklm import ChatError, NotebookLMClient, SourceAddError
 from notebooklm.types import AskResult, Notebook
 
 from vsummary.logging import log_event
+from vsummary.model.channel import ManualSummaryOperation
 from vsummary.model.video import Topic, VideoSummary
 from vsummary.services.notebook_quota import quota_guard
 from vsummary.settings import DEFAULT_CONFIG, RuntimeConfig, runtime_config
@@ -512,6 +513,52 @@ def _topic_list_prompt(*, output_language: str = DEFAULT_CONFIG.output_language)
     )
 
 
+async def _find_saved_video(ref: VideoRef, language: str) -> VideoSummary | None:
+    """Find the cache record of a video for an output language.
+
+    Raises:
+        pymongo.errors.PyMongoError: If the cache cannot be read.
+    """
+    return await VideoSummary.find_one(
+        VideoSummary.source == ref.source,
+        VideoSummary.video_id == ref.video_id,
+        VideoSummary.output_language == language.strip().casefold(),
+    )
+
+
+async def has_saved_result(
+    ref: VideoRef,
+    operation: ManualSummaryOperation,
+    topic_index: int | None,
+    *,
+    config: RuntimeConfig | None = None,
+) -> bool:
+    """Tell whether a manual request can be answered without NotebookLM.
+
+    Args:
+        ref: Source and video identity of the request.
+        operation: Requested output.
+        topic_index: Zero-based topic index for a single-topic request.
+        config: Output language. Defaults to runtime settings.
+
+    Returns:
+        Whether the cache has everything the request needs. This includes a topic number
+            that does not exist, because the saved topics are enough to reject it.
+
+    Raises:
+        pymongo.errors.PyMongoError: If the cache cannot be read.
+    """
+    video = await _find_saved_video(ref, runtime_config(config).output_language)
+    if video is None or not video.topics:
+        return False
+    if operation is ManualSummaryOperation.TOPICS:
+        return True
+    if operation is ManualSummaryOperation.DETAIL_ALL:
+        return all(topic.detail for topic in video.topics)
+    index = topic_index or 0
+    return index >= len(video.topics) or bool(video.topics[index].detail)
+
+
 async def _get_or_create_topic_list(
     client: NotebookLMClient,
     ref: VideoRef,
@@ -551,11 +598,7 @@ async def _get_or_create_topic_list(
     language_key = output_language.casefold()
 
     logger.info(f"Checking if video {video_link} is already in database...")
-    video = await VideoSummary.find_one(
-        VideoSummary.source == ref.source,
-        VideoSummary.video_id == ref.video_id,
-        VideoSummary.output_language == language_key,
-    )
+    video = await _find_saved_video(ref, output_language)
     if video and video.topics:
         video.topics = _validated_topics(video.topics)
         return video, None

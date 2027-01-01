@@ -15,6 +15,7 @@ from vsummary.model.channel import (
     FollowedChannel,
     SummaryJob,
 )
+from vsummary.model.video import VideoSummary
 from vsummary.services.notebook_login import login_status
 
 
@@ -49,7 +50,12 @@ async def database():
     try:
         await init_beanie(
             database=database,
-            document_models=[SummaryJob, AutoSummaryTopicPolicy, FollowedChannel],
+            document_models=[
+                SummaryJob,
+                AutoSummaryTopicPolicy,
+                FollowedChannel,
+                VideoSummary,
+            ],
         )
         yield database
     finally:

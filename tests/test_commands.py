@@ -908,6 +908,20 @@ async def test_queued_reply_explains_a_wait_for_a_busy_video(command, reply, bus
     assert interaction.followup.messages == [(reply, {"ephemeral": True})]
 
 
+async def test_queued_reply_promises_no_wait_for_a_saved_result(monkeypatch):
+    monkeypatch.setattr(
+        summarizer_module, "has_saved_result", AsyncMock(return_value=True)
+    )
+    bot = make_worker_bot(get_cog=lambda _: SimpleNamespace(enqueue=AsyncMock()))
+    interaction = FakeInteraction()
+
+    async with bot.video_work.for_video(VIDEO_REF):
+        await Summarizer.topics.callback(Summarizer(bot), interaction, VIDEO_ID)
+
+    [(reply, _)] = interaction.followup.messages
+    assert reply == "YouTube video topics are queued and will be posted here."
+
+
 @pytest.mark.parametrize(
     ("command", "arguments", "expected"),
     [
