@@ -136,6 +136,7 @@ tests/                     # focused files are named after the module they cover
 ├── discord_fakes.py         # interactions, channels, and threads
 ├── summary_fakes.py         # NotebookLM client, documents, and jobs
 ├── test_commands.py         # summary, queue, and cache slash commands
+├── test_start_script.py     # the container start script
 ├── test_startup.py          # startup, server checks, and readiness checks
 ├── test_servers.py          # the single-server policy
 ├── test_migrate.py          # vsummary-migrate; partly needs MONGODB_TEST_URI
