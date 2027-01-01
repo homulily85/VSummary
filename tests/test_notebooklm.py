@@ -864,3 +864,40 @@ async def test_hook_can_defer_generation_before_a_notebook_exists():
 
     assert caught.value is error
     assert client.created == []
+
+
+RULES = summarizer_util.ContentRules("Leave out the secret part.", "Not allowed.")
+
+
+async def test_content_rules_reach_the_topic_and_every_detail_question():
+    client = FakeNotebookClient(answers=['[{"name": "A"}, {"name": "B"}]', "a", "b"])
+
+    await summarizer_util.NotebookLMSummaryService(client).summarize(
+        VIDEO_REF, content_rules=RULES
+    )
+
+    assert len(client.prompts) == 3
+    assert all(RULES.instructions in prompt for _, prompt in client.prompts)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '[{"name": "NOTHING_ALLOWED"}]',
+        '[{"name": "Intro"}, {"name": " nothing_allowed "}]',
+    ],
+)
+@pytest.mark.parametrize(
+    "name", ["get_topic_list", "get_topic_details", "get_topic_details_all"]
+)
+async def test_video_excluded_by_content_rules_is_refused_and_not_saved(name, answer):
+    client = FakeNotebookClient(answers=[answer])
+    arguments = (0,) if name == "get_topic_details" else ()
+
+    with pytest.raises(summarizer_util.SummaryRefused, match="Not allowed."):
+        await getattr(summarizer_util, name)(
+            client, VIDEO_REF, *arguments, content_rules=RULES
+        )
+
+    assert FakeVideoRecord.records == []
+    assert client.deleted == ["notebook-1"]

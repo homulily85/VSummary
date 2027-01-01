@@ -868,3 +868,26 @@ async def test_failed_poll_does_not_move_the_start_of_the_next_one(failure):
     await poller.check_new_videos()
 
     assert channel.last_polled_at == last_polled_at
+
+
+async def test_subclass_can_refuse_a_channel_after_its_lookup():
+    channel = HolodexChannel(id="UC123", name="Test Channel", org="Other")
+    checked = []
+
+    class Restricted(AutosummaryCommands):
+        def channel_refusal(self, channel):
+            checked.append(channel)
+            return "This channel is not allowed."
+
+    cog = Restricted(make_worker_bot())
+    cog.holodex.fetch_channel = AsyncMock(return_value=channel)
+    FakeFollowedChannel.find_one_result = None
+    interaction = FakeInteraction()
+
+    await AutosummaryCommands.addchannel.callback(cog, interaction, "UC123")
+
+    assert checked == [channel]
+    assert interaction.followup.messages == [
+        ("This channel is not allowed.", {"ephemeral": True})
+    ]
+    assert FakeFollowedChannel.records == []

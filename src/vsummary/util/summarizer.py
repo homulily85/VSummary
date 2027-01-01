@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -35,6 +36,23 @@ _CITATION_RUN = re.compile(
 )
 
 
+# NotebookLM answers with this topic name when content rules exclude a whole video.
+NOTHING_ALLOWED = "NOTHING_ALLOWED"
+
+
+@dataclass(frozen=True, slots=True)
+class ContentRules:
+    """Describe what summaries must leave out.
+
+    Attributes:
+        instructions: Sentences added to the topic-list and detail questions.
+        refusal: Message for users when the rules exclude a whole video.
+    """
+
+    instructions: str
+    refusal: str
+
+
 class SummaryServiceError(Exception):
     """Base class for errors classified by the summary workflow."""
 
@@ -45,6 +63,13 @@ class TransientSummaryError(SummaryServiceError):
 
 class PermanentSummaryError(SummaryServiceError):
     """Signal an invalid request or result that should end generation retries."""
+
+
+class SummaryRefused(PermanentSummaryError):
+    """Signal that a policy or its content rules do not allow a summary.
+
+    The message is shown unchanged to the user who asked for the summary.
+    """
 
 
 class InvalidSummaryResponse(TransientSummaryError):
@@ -171,6 +196,7 @@ class NotebookLMSummaryService:
         *,
         use_youtube_audio: bool = False,
         before_notebook: Callable[[], Awaitable[None]] | None = None,
+        content_rules: ContentRules | None = None,
     ) -> list[Topic]:
         """Return detailed topics for a recording, reusing cached output when available.
 
@@ -180,6 +206,7 @@ class NotebookLMSummaryService:
                 watch URL when a notebook is needed.
             before_notebook: Optional step before a notebook is created, which can
                 raise to stop. Skipped when the cache has everything.
+            content_rules: What new topics and details must leave out, if anything.
 
         Returns:
             Ordered topics containing names and generated details.
@@ -189,6 +216,7 @@ class NotebookLMSummaryService:
                 fails, or a NotebookLM answer needs to be retried.
             PermanentSummaryError: If the request is invalid or generation produces
                 unusable data.
+            SummaryRefused: If the content rules exclude the whole video.
             MediaError: If audio for an upload cannot be prepared.
             notebooklm.NotebookLMError: If an unclassified NotebookLM error propagates.
             pymongo.errors.PyMongoError: If a cache read or write fails.
@@ -200,6 +228,7 @@ class NotebookLMSummaryService:
                 use_youtube_audio=use_youtube_audio,
                 config=self.config,
                 before_notebook=before_notebook,
+                content_rules=content_rules,
             )
         except SourceAddError as exc:
             log_event(
@@ -289,17 +318,21 @@ def _validated_topics(topics: Sequence[Topic]) -> list[Topic]:
     return validated
 
 
-def _parse_topics(answer: str) -> list[Topic]:
+def _parse_topics(
+    answer: str, content_rules: ContentRules | None = None
+) -> list[Topic]:
     """Decode a NotebookLM topic-list response.
 
     Args:
         answer: JSON text containing a list of objects with string ``name`` fields.
+        content_rules: Rules that were part of the question, if any.
 
     Returns:
         Ordered topics with validated, trimmed names.
 
     Raises:
         InvalidSummaryResponse: If the JSON, list structure, or topic names are invalid.
+        SummaryRefused: If the content rules exclude the whole video.
     """
     try:
         payload = json.loads(answer)
@@ -316,6 +349,10 @@ def _parse_topics(answer: str) -> list[Topic]:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
             raise InvalidSummaryResponse("NotebookLM topic data is missing a name")
         topics.append(Topic(name=item["name"]))
+    if content_rules is not None and any(
+        topic.name.strip().upper() == NOTHING_ALLOWED for topic in topics
+    ):
+        raise SummaryRefused(content_rules.refusal)
     return _validated_topics(topics)
 
 
@@ -449,6 +486,7 @@ def _topic_prompt(
     topic_index: int,
     *,
     output_language: str = DEFAULT_CONFIG.output_language,
+    content_rules: ContentRules | None = None,
 ) -> str:
     """Build a detailed-summary question for one topic.
 
@@ -458,6 +496,7 @@ def _topic_prompt(
         topic_index: Valid zero-based index of the target topic.
         output_language: Language requested for the generated prose. Defaults to
             English.
+        content_rules: What the detail must leave out, if anything.
 
     Returns:
         NotebookLM prompt scoped to the selected topic and its boundaries.
@@ -466,6 +505,7 @@ def _topic_prompt(
         IndexError: If topic indexing runs outside the list.
     """
     boundaries = _topic_boundaries(topics, topic_index)
+    rules = f"{content_rules.instructions} " if content_rules else ""
     return (
         f"Summarize topic {topic_index + 1} of {len(topics)} in chronological order. "
         f"Write a detailed, coherent explanation in {output_language.strip()} of only the topic "
@@ -485,15 +525,26 @@ def _topic_prompt(
         f"Do not use bullets, numbered lists, headings, labels such as 'Subtopic:', "
         f"a title, or meta-commentary. Do not discuss adjacent topics. Use only "
         f"information supported by the video and do not invent missing details. "
+        f"{rules}"
         "Return only the prose summary. End immediately after the final sentence "
         "of the summary. Do not append follow-up questions, suggested questions, "
         "or invitations to continue the discussion."
     )
 
 
-def _topic_list_prompt(*, output_language: str = DEFAULT_CONFIG.output_language) -> str:
-    """Build a prompt for chronological topic extraction."""
+def _topic_list_prompt(
+    *,
+    output_language: str = DEFAULT_CONFIG.output_language,
+    content_rules: ContentRules | None = None,
+) -> str:
+    """Build a prompt for chronological topic extraction within any content rules."""
     output_language = output_language.strip()
+    rules = (
+        f"{content_rules.instructions} If these rules exclude the whole video, return "
+        f'only [{{"name": "{NOTHING_ALLOWED}"}}] without translating it. '
+        if content_rules
+        else ""
+    )
     return (
         "List the topics of this video in chronological order. Each topic is a "
         "continuous discussion with one shared focus. Keep directly related "
@@ -508,6 +559,7 @@ def _topic_list_prompt(*, output_language: str = DEFAULT_CONFIG.output_language)
         f"Write every topic name in {output_language}, regardless of the language spoken in "
         "the video or used in its transcript. Translate descriptive topic names "
         f"from other languages into {output_language}. Keep each name within 100 characters. "
+        f"{rules}"
         'Return a JSON list using this structure: [{"name": "topic name"}]. '
         "Return JSON only, do not include any other text in your response."
     )
@@ -566,6 +618,7 @@ async def _get_or_create_topic_list(
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
     before_notebook: Callable[[], Awaitable[None]] | None = None,
+    content_rules: ContentRules | None = None,
 ) -> tuple[VideoSummary, "Notebook | None"]:
     """Load cached topics or generate and save a validated list.
 
@@ -578,6 +631,7 @@ async def _get_or_create_topic_list(
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
         before_notebook: Optional step before a notebook is created.
+        content_rules: What new topics and details must leave out, if anything.
 
     Returns:
         Pair containing the cache record and the temporary notebook, or ``None`` for the
@@ -587,6 +641,7 @@ async def _get_or_create_topic_list(
         InvalidSummaryResponse: If cached or generated topic data is invalid.
         PermanentSummaryError: If the extraction question is rejected as
             invalid.
+        SummaryRefused: If the content rules exclude the whole video.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
         MediaError: If audio for an upload cannot be prepared.
@@ -618,12 +673,14 @@ async def _get_or_create_topic_list(
         response = await _ask_notebook(
             client,
             notebook.id,
-            _topic_list_prompt(output_language=output_language),
+            _topic_list_prompt(
+                output_language=output_language, content_rules=content_rules
+            ),
             phase="topic_extraction",
             ref=ref,
             topic_count=0,
         )
-        topics_objects = _parse_topics(response.answer)
+        topics_objects = _parse_topics(response.answer, content_rules)
 
         logger.info("Saving validated topics to database...")
         if video:
@@ -651,6 +708,7 @@ async def get_topic_list(
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
     before_notebook: Callable[[], Awaitable[None]] | None = None,
+    content_rules: ContentRules | None = None,
 ):
     """Return the ordered topics for one video and configured language.
 
@@ -663,6 +721,7 @@ async def get_topic_list(
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
         before_notebook: Optional step before a notebook is created.
+        content_rules: What new topics and details must leave out, if anything.
 
     Returns:
         List of ``Topic`` objects in source order, including any cached details.
@@ -671,6 +730,7 @@ async def get_topic_list(
         InvalidSummaryResponse: If cached or generated topics are invalid.
         PermanentSummaryError: If a generation question is invalid or exceeds the byte
             budget.
+        SummaryRefused: If the content rules exclude the whole video.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
         MediaError: If audio for an upload cannot be prepared.
@@ -684,6 +744,7 @@ async def get_topic_list(
         use_youtube_audio=use_youtube_audio,
         config=config,
         before_notebook=before_notebook,
+        content_rules=content_rules,
     )
     if notebook is None:
         return video.topics
@@ -702,6 +763,7 @@ async def get_topic_details(
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
     before_notebook: Callable[[], Awaitable[None]] | None = None,
+    content_rules: ContentRules | None = None,
 ) -> Topic:
     """Read or generate the explanation for a single topic.
 
@@ -715,6 +777,7 @@ async def get_topic_details(
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
         before_notebook: Optional step before a notebook is created.
+        content_rules: What new topics and details must leave out, if anything.
 
     Returns:
         Copy of the selected topic with its detail.
@@ -725,6 +788,7 @@ async def get_topic_details(
             only citations.
         PermanentSummaryError: If a generation question is rejected or exceeds the byte
             budget.
+        SummaryRefused: If the content rules exclude the whole video.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
         MediaError: If audio for an upload cannot be prepared.
@@ -737,6 +801,7 @@ async def get_topic_details(
         use_youtube_audio=use_youtube_audio,
         config=config,
         before_notebook=before_notebook,
+        content_rules=content_rules,
     )
     topics = _validated_topics(video.topics or [])
 
@@ -756,7 +821,10 @@ async def get_topic_details(
                 before_notebook=before_notebook,
             )
         prompt = _topic_prompt(
-            topics, topic_index, output_language=runtime_config(config).output_language
+            topics,
+            topic_index,
+            output_language=runtime_config(config).output_language,
+            content_rules=content_rules,
         )
         logger.info("Asking notebook for topic details...")
         response = await _ask_notebook(
@@ -786,6 +854,7 @@ async def get_topic_details_all(
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
     before_notebook: Callable[[], Awaitable[None]] | None = None,
+    content_rules: ContentRules | None = None,
 ) -> list[Topic]:
     """Return details for all topics, filling in missing explanations.
 
@@ -798,6 +867,7 @@ async def get_topic_details_all(
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
         before_notebook: Optional step before a notebook is created.
+        content_rules: What new topics and details must leave out, if anything.
 
     Returns:
         Ordered copies of the topics with their details.
@@ -807,6 +877,7 @@ async def get_topic_details_all(
             only citations.
         PermanentSummaryError: If a generation question is rejected or exceeds the byte
             budget.
+        SummaryRefused: If the content rules exclude the whole video.
         UnsupportedVideoSource: If the reference cannot be turned into a source URL.
         notebooklm.NotebookLMError: If a NotebookLM request fails.
         MediaError: If audio for an upload cannot be prepared.
@@ -819,6 +890,7 @@ async def get_topic_details_all(
         use_youtube_audio=use_youtube_audio,
         config=config,
         before_notebook=before_notebook,
+        content_rules=content_rules,
     )
     topics = _validated_topics(video.topics or [])
 
@@ -838,7 +910,10 @@ async def get_topic_details_all(
             detail = topic.detail
             if not detail:
                 prompt = _topic_prompt(
-                    topics, i, output_language=runtime_config(config).output_language
+                    topics,
+                    i,
+                    output_language=runtime_config(config).output_language,
+                    content_rules=content_rules,
                 )
                 logger.info(f"Asking notebook for details on topic: '{topic.name}'...")
 

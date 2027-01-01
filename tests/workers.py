@@ -12,6 +12,7 @@ class FakeServerPolicy:
     """Serve servers given with the channel for their automatic summaries."""
 
     guild_id = None
+    content_rules = None
 
     def __init__(self, channels=None):
         self.channels = {789: 123} if channels is None else channels

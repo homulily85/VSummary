@@ -40,6 +40,10 @@ class PermanentHolodexError(HolodexError):
     """Signal a Holodex failure that the client cannot resolve by retrying."""
 
 
+class VideoNotFoundError(PermanentHolodexError):
+    """Signal that Holodex does not know a video."""
+
+
 class MalformedHolodexResponse(PermanentHolodexError):
     """Signal that a Holodex response could not be decoded or validated."""
 
@@ -51,10 +55,12 @@ class HolodexChannel:
     Attributes:
         id: Holodex channel identifier.
         name: Channel display name.
+        org: Organization such as ``Hololive``, or ``None`` if Holodex lists none.
     """
 
     id: str
     name: str
+    org: str | None = None
 
 
 @dataclass(frozen=True)
@@ -231,8 +237,7 @@ class HolodexClient:
                 f"Holodex returned HTTP {response.status_code} for channel '{channel_id}'"
             )
         try:
-            data = response.json()
-            return HolodexChannel(id=str(data["id"]), name=str(data["name"]))
+            return _parse_channel(response.json())
         except (KeyError, TypeError, ValueError) as exc:
             raise MalformedHolodexResponse(
                 f"Invalid channel response for '{channel_id}'"
@@ -301,27 +306,68 @@ class HolodexClient:
             MalformedHolodexResponse: If the response has an unexpected ID or invalid
                 topic data.
         """
-        response = await self._request("GET", f"/videos/{video_id}", retries=0)
-        if response.status_code == 404:
-            raise PermanentHolodexError(f"Video '{video_id}' not found on Holodex")
-        if response.is_error:
-            raise PermanentHolodexError(
-                f"Holodex returned HTTP {response.status_code} for video '{video_id}'"
-            )
+        data = await self._fetch_video(video_id, retries=0)
         try:
-            data = response.json()
-            if not isinstance(data, dict) or str(data.get("id")) != video_id:
-                raise ValueError("invalid video response")
             topic_id = data.get("topic_id")
             if topic_id is None:
                 return None
             if not isinstance(topic_id, str):
                 raise TypeError("invalid topic ID")
             return topic_id.strip() or None
-        except (TypeError, ValueError) as exc:
+        except TypeError as exc:
             raise MalformedHolodexResponse(
                 f"Invalid topic response for video '{video_id}'"
             ) from exc
+
+    async def fetch_video_channel(self, video_id: str) -> HolodexChannel:
+        """Read which channel uploaded a video.
+
+        Args:
+            video_id: YouTube ID expected in the Holodex response.
+
+        Returns:
+            Uploader with its organization.
+
+        Raises:
+            VideoNotFoundError: If Holodex does not know the video.
+            TransientHolodexError: If transient request failures exhaust retries.
+            PermanentHolodexError: If another non-retryable HTTP error is returned.
+            MalformedHolodexResponse: If the response has an unexpected ID or lacks
+                usable channel fields.
+        """
+        data = await self._fetch_video(video_id)
+        try:
+            return _parse_channel(data["channel"])
+        except (KeyError, TypeError) as exc:
+            raise MalformedHolodexResponse(
+                f"Invalid channel response for video '{video_id}'"
+            ) from exc
+
+    async def _fetch_video(self, video_id: str, *, retries: int | None = None) -> dict:
+        """Read one video and check that Holodex returned the requested one.
+
+        Raises:
+            VideoNotFoundError: If Holodex does not know the video.
+            TransientHolodexError: If transient request failures exhaust retries.
+            PermanentHolodexError: If another non-retryable HTTP error is returned.
+            MalformedHolodexResponse: If the response is not the requested video.
+        """
+        response = await self._request("GET", f"/videos/{video_id}", retries=retries)
+        if response.status_code == 404:
+            raise VideoNotFoundError(f"Video '{video_id}' not found on Holodex")
+        if response.is_error:
+            raise PermanentHolodexError(
+                f"Holodex returned HTTP {response.status_code} for video '{video_id}'"
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise MalformedHolodexResponse(
+                f"Invalid response for video '{video_id}'"
+            ) from exc
+        if not isinstance(data, dict) or str(data.get("id")) != video_id:
+            raise MalformedHolodexResponse(f"Invalid response for video '{video_id}'")
+        return data
 
     async def fetch_channel_videos_since(
         self,
@@ -391,6 +437,19 @@ def _retry_delay(response: httpx.Response, attempt: int) -> float:
             if isfinite(delay) and delay >= 0:
                 return delay
     return float(2**attempt)
+
+
+def _parse_channel(data: dict) -> HolodexChannel:
+    """Decode the channel fields shared by channel and video responses.
+
+    Raises:
+        KeyError: If the ID or name is missing.
+        TypeError: If the data is not an object or the organization is not text.
+    """
+    org = data.get("org") if isinstance(data, dict) else None
+    if org is not None and not isinstance(org, str):
+        raise TypeError("invalid channel organization")
+    return HolodexChannel(id=str(data["id"]), name=str(data["name"]), org=org)
 
 
 def _parse_video(video: dict) -> HolodexVideo:

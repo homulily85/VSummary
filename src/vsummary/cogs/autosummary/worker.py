@@ -35,6 +35,7 @@ from vsummary.util.permissions import (
 )
 from vsummary.util.summarizer import (
     PermanentSummaryError,
+    SummaryRefused,
     TransientSummaryError,
 )
 
@@ -178,6 +179,7 @@ class AutoSummaryWorker:
                 partial(
                     self.summary_service.summarize,
                     before_notebook=partial(self.bot.policy.before_generation, job),
+                    content_rules=self.bot.policy.content_rules,
                 ),
                 self._fail,
                 config=self.config,
@@ -341,6 +343,8 @@ class AutoSummaryWorker:
     ) -> bool:
         """Log a generation failure and schedule the job's next action.
 
+        Cancel a refused job without a notice, because nobody asked for it.
+
         Args:
             job: Automatic job whose generation failed.
             exc: Error to log and record.
@@ -354,6 +358,22 @@ class AutoSummaryWorker:
         Raises:
             pymongo.errors.PyMongoError: If the save fails.
         """
+        if isinstance(exc, SummaryRefused):
+            job.status = JobStatus.CANCELLED
+            job.last_error = str(exc)
+            job.wait_reason = None
+            self.jobs.release(job)
+            saved = await self._save_item(job)
+            if saved:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "Cancelled auto-summary for %s: %s",
+                    job.video_id,
+                    exc,
+                    **self._job_context(job),
+                )
+            return saved
         if not isinstance(exc, (GenerationDeferred, AudioFallbackDisabledError)):
             if isinstance(exc, PermanentSummaryError):
                 level, text = logging.WARNING, "Permanent summary source failure for %s"
