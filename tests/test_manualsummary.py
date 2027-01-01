@@ -8,6 +8,7 @@ import discord
 import pytest
 from discord_fakes import make_text_channel, reload_job
 from pymongo.errors import AutoReconnect
+from summary_fakes import FakeNotebookClient
 from workers import make_manual_worker
 
 import vsummary.cogs.manualsummary.manualsummary as manualsummary_module
@@ -20,6 +21,7 @@ from vsummary.model.channel import (
 )
 from vsummary.model.video import Topic
 from vsummary.services import summary_jobs
+from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.settings import RuntimeConfig
 from vsummary.util.audio import MediaUnavailableError
 from vsummary.util.summarizer import InvalidSummaryResponse, PermanentSummaryError
@@ -98,6 +100,25 @@ async def test_manual_invalid_response_retry_budget_and_config_propagation(monke
     assert job.status is JobStatus.READY_TO_DELIVER
     assert summary.await_count == 3
     assert summary.await_args.kwargs["config"].output_language == "Vietnamese"
+
+
+@pytest.mark.parametrize("operation", list(ManualSummaryOperation))
+async def test_policy_can_postpone_manual_work_that_is_not_cached(
+    fake_storage, operation
+):
+    client = FakeNotebookClient()
+    cog, job = make_manual_fallback_job(operation=operation)
+    cog.bot.notebook_client = client
+    cog.settings = RuntimeConfig()
+    retry_at = datetime.now(UTC) + timedelta(hours=3)
+    cog.bot.policy.before_generation.side_effect = GenerationDeferred("limit", retry_at)
+
+    await cog._generate(job)
+
+    cog.bot.policy.before_generation.assert_awaited_once_with(job)
+    assert client.created == []
+    assert (job.status, job.next_attempt_at) == (JobStatus.QUEUED, retry_at)
+    assert job.retry_count == 1
 
 
 @pytest.mark.asyncio
@@ -191,7 +212,9 @@ async def test_manual_audio_fallback_resumes_each_operation(
     await cog._generate(job)
 
     assert job.status is JobStatus.READY_TO_DELIVER
-    assert summary.await_args.kwargs == {
+    options = dict(summary.await_args.kwargs)
+    assert options.pop("before_notebook").args == (job,)
+    assert options == {
         "use_youtube_audio": True,
         "config": cog.config,
     }

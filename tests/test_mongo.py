@@ -10,7 +10,12 @@ import httpx
 import pytest
 from pymongo.errors import DuplicateKeyError
 from summary_fakes import auto_job
-from workers import make_auto_worker, make_manual_worker, make_worker_bot
+from workers import (
+    FakeServerPolicy,
+    make_auto_worker,
+    make_manual_worker,
+    make_worker_bot,
+)
 
 from vsummary.cogs.autosummary.polling import HolodexPoller
 from vsummary.model.channel import (
@@ -284,3 +289,47 @@ async def test_recording_a_poll_does_not_restore_a_removed_channel(database):
     await FollowedChannel.find_one({"channel_id": "UC1"}).delete()
     await channel.record_poll(now)
     assert await FollowedChannel.count() == 0
+
+
+async def test_servers_following_one_channel_each_get_a_job(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+    for guild_id in (1, 2):
+        await FollowedChannel(
+            guild_id=guild_id,
+            channel_id="UC1",
+            name="Name",
+            added_at=now - timedelta(days=1),
+        ).insert()
+    video = holodex.HolodexVideo("video", "Title", None, now, "Name")
+    fetch = AsyncMock(return_value=[video])
+    policy = FakeServerPolicy({1: None, 2: None})
+    bot = make_worker_bot(
+        policy=policy, holodex=AsyncMock(fetch_channel_videos_since=fetch)
+    )
+
+    for _ in range(2):
+        await HolodexPoller(bot).check_new_videos()
+
+    assert fetch.await_count == 2
+    jobs = await SummaryJob.find().to_list()
+    assert sorted(job.guild_id for job in jobs) == [1, 2]
+
+
+async def test_auto_worker_leaves_jobs_of_servers_without_a_channel(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+    for guild_id, minutes in ((1, 3), (2, 2), (3, -60)):
+        job = auto_job(guild_id=guild_id)
+        job.next_attempt_at = now - timedelta(minutes=minutes)
+        await job.insert()
+    worker = make_auto_worker(
+        policy=FakeServerPolicy({1: None, 2: 123, 3: 123}),
+        get_channel=lambda _: object(),
+    )
+    worker._process_pending_video = AsyncMock()
+    assert sorted(await worker.jobs.servers_with_due_jobs()) == [1, 2]
+
+    await worker.process_due_videos()
+
+    processed = [c.args[0] for c in worker._process_pending_video.await_args_list]
+    assert [job.guild_id for job in processed] == [2]
+    assert (await SummaryJob.find_one({"guild_id": 1})).status is JobStatus.QUEUED

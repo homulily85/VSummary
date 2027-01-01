@@ -2,6 +2,8 @@
 
 import logging
 import uuid
+from collections.abc import Collection
+from functools import partial
 from typing import TYPE_CHECKING
 
 from vsummary.logging import log_event
@@ -75,14 +77,16 @@ class AutoSummaryWorker:
     async def process_due_videos(self):
         """Claim and advance due automatic jobs one at a time.
 
-        Stop when the delivery channel is unavailable. A job stays queued until its
-        turn. Log failures from individual jobs and continue.
+        Leave the jobs of servers without a usable channel queued. Every job stays
+        queued until its turn. Log failures from individual jobs and continue.
 
         Raises:
             pymongo.errors.PyMongoError: If claiming due jobs fails.
         """
-        while await self._get_auto_summary_channel() is not None:
-            job = await self._claim_next_job()
+        # Check a server's channel again only in the next run, so it is reported once.
+        paused: set[int] = set()
+        while guild_ids := await self._ready_servers(paused):
+            job = await self._claim_next_job(guild_ids)
             if job is None:
                 return
             try:
@@ -94,8 +98,33 @@ class AutoSummaryWorker:
                     extra={"context": self._job_context(job)},
                 )
 
-    async def _claim_next_job(self):
+    async def _ready_servers(self, paused: set[int]) -> list[int]:
+        """Find servers that have due jobs and a channel to post them in.
+
+        Args:
+            paused: Servers to skip. Those without a usable channel are added.
+
+        Returns:
+            IDs of the servers whose jobs may run.
+
+        Raises:
+            pymongo.errors.PyMongoError: If due jobs cannot be read.
+        """
+        ready = []
+        for guild_id in await self.jobs.servers_with_due_jobs():
+            if guild_id in paused or not self.bot.policy.serves(guild_id):
+                continue
+            if await self._get_auto_summary_channel(guild_id) is None:
+                paused.add(guild_id)
+            else:
+                ready.append(guild_id)
+        return ready
+
+    async def _claim_next_job(self, guild_ids: Collection[int] | None = None):
         """Claim the next automatic job, including one with a missing or expired lease.
+
+        Args:
+            guild_ids: Servers whose jobs may run, or ``None`` for every server.
 
         Returns:
             Claimed job to generate or deliver, or ``None`` if none is due.
@@ -103,7 +132,7 @@ class AutoSummaryWorker:
         Raises:
             pymongo.errors.PyMongoError: If the claim operation fails.
         """
-        return await self.jobs.claim_next_job()
+        return await self.jobs.claim_next_job(guild_ids=guild_ids)
 
     async def _process_pending_video(self, job):
         """Advance one automatic job under a renewable lease.
@@ -146,7 +175,10 @@ class AutoSummaryWorker:
         if not job.summary_details:
             details = await generate_for_job(
                 job,
-                self.summary_service.summarize,
+                partial(
+                    self.summary_service.summarize,
+                    before_notebook=partial(self.bot.policy.before_generation, job),
+                ),
                 self._fail,
                 config=self.config,
                 video_work=self.bot.video_work,
@@ -242,7 +274,7 @@ class AutoSummaryWorker:
     async def _deliver_for_job(self, job):
         """Render missing cards and deliver the remaining automatic summary payload.
 
-        Post an overview in the configured channel and the topics in its thread when
+        Post an overview in the server's channel and the topics in its thread when
         Discord allows it. Send failure notices and text saved by earlier versions
         unchanged.
 
@@ -263,13 +295,13 @@ class AutoSummaryWorker:
         has_cards = bool(job.detail_headings) and not job.failure_notice
 
         async def resolve_channel():
-            """Resolve the configured channel, or the thread for its topic cards.
+            """Resolve the server's channel, or the thread for its topic cards.
 
             Raises:
                 discord.HTTPException: If the overview or thread cannot be created.
                 LeaseLostError: If another worker owns the job.
             """
-            channel = await self._get_auto_summary_channel()
+            channel = await self._get_auto_summary_channel(job.guild_id)
             if channel is None or not has_cards:
                 return channel
             return await resolve_detail_destination(
@@ -375,17 +407,22 @@ class AutoSummaryWorker:
         )
         return message
 
-    async def _get_auto_summary_channel(self):
-        """Resolve the configured automatic summary destination from Discord's cache.
+    async def _get_auto_summary_channel(self, guild_id: int):
+        """Resolve a server's automatic summary destination from Discord's cache.
+
+        Args:
+            guild_id: Discord server that the summaries belong to.
 
         Returns:
             Cached channel, or ``None`` when the destination is unavailable,
                 unconfigured, in another server, or lacks a required permission.
         """
-        channel_id = runtime_config(self.settings).auto_summary_channel_id
+        channel_id = await self.bot.policy.auto_summary_channel_id(guild_id)
         if channel_id is None:
             logger.error(
-                "discord.auto_summary_channel_id is not set; pausing auto-summary jobs."
+                "No auto-summary channel is set for server %s; pausing its "
+                "auto-summary jobs.",
+                guild_id,
             )
             return None
         channel = self.bot.get_channel(channel_id)
@@ -398,13 +435,13 @@ class AutoSummaryWorker:
                 discord_channel_id=channel_id,
             )
             return None
-        if not in_configured_server(channel, self.config.discord_guild_id):
+        if not in_configured_server(channel, guild_id):
             log_event(
                 logger,
                 logging.ERROR,
-                "Auto-summary channel %s is not in the configured server; "
-                "pausing auto-summary jobs.",
+                "Auto-summary channel %s is not in server %s; pausing auto-summary jobs.",
                 channel_id,
+                guild_id,
                 discord_channel_id=channel_id,
             )
             return None

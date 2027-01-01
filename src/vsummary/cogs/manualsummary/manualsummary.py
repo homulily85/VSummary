@@ -4,6 +4,7 @@ import logging
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING
 
 from discord.ext import commands, tasks
@@ -316,6 +317,7 @@ class ManualSummary(commands.Cog):
         """
         client = self.bot.notebook_client
         options["config"] = self.config
+        options["before_notebook"] = partial(self.bot.policy.before_generation, job)
         if job.operation == ManualSummaryOperation.TOPICS:
             topics = await get_topic_list(client, ref, **options)
             pages = _format_topic_pages(topics)

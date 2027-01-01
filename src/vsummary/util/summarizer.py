@@ -165,7 +165,11 @@ class NotebookLMSummaryService:
         self.config = config
 
     async def summarize(
-        self, ref: VideoRef, *, use_youtube_audio: bool = False
+        self,
+        ref: VideoRef,
+        *,
+        use_youtube_audio: bool = False,
+        before_notebook: Callable[[], Awaitable[None]] | None = None,
     ) -> list[Topic]:
         """Return detailed topics for a recording, reusing cached output when available.
 
@@ -173,6 +177,8 @@ class NotebookLMSummaryService:
             ref: Media reference identifying the source and its cache entry.
             use_youtube_audio: Whether to upload YouTube audio instead of attaching the
                 watch URL when a notebook is needed.
+            before_notebook: Optional step before a notebook is created, which can
+                raise to stop. Skipped when the cache has everything.
 
         Returns:
             Ordered topics containing names and generated details.
@@ -192,6 +198,7 @@ class NotebookLMSummaryService:
                 ref,
                 use_youtube_audio=use_youtube_audio,
                 config=self.config,
+                before_notebook=before_notebook,
             )
         except SourceAddError as exc:
             log_event(
@@ -386,6 +393,7 @@ async def _create_notebook_with_source(
     ref: VideoRef,
     *,
     use_youtube_audio: bool = False,
+    before_notebook: Callable[[], Awaitable[None]] | None = None,
 ) -> "Notebook":
     """Open a temporary notebook and attach the requested source.
 
@@ -397,6 +405,8 @@ async def _create_notebook_with_source(
         ref: Media reference used for the URL and source selection.
         use_youtube_audio: Whether to upload downloaded YouTube audio while retaining
             the original reference.
+        before_notebook: Optional step after the account check, which can raise to stop
+            before anything is created.
 
     Returns:
         Notebook with its source attached. The caller owns its deletion.
@@ -409,6 +419,8 @@ async def _create_notebook_with_source(
     """
     video_link = build_video_url(ref)
     async with quota_guard(client):
+        if before_notebook is not None:
+            await before_notebook()
         notebook = await client.notebooks.create(video_link)
         try:
             upload = _audio_upload(ref, use_youtube_audio=use_youtube_audio)
@@ -506,6 +518,7 @@ async def _get_or_create_topic_list(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
+    before_notebook: Callable[[], Awaitable[None]] | None = None,
 ) -> tuple[VideoSummary, "Notebook | None"]:
     """Load cached topics or generate and save a validated list.
 
@@ -517,6 +530,7 @@ async def _get_or_create_topic_list(
         ref: Media reference identifying the source and cache key.
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
+        before_notebook: Optional step before a notebook is created.
 
     Returns:
         Pair containing the cache record and the temporary notebook, or ``None`` for the
@@ -551,7 +565,10 @@ async def _get_or_create_topic_list(
     )
 
     notebook = await _create_notebook_with_source(
-        client, ref, use_youtube_audio=use_youtube_audio
+        client,
+        ref,
+        use_youtube_audio=use_youtube_audio,
+        before_notebook=before_notebook,
     )
     try:
         logger.info(f"Asking notebook {notebook.id} for topics...")
@@ -590,6 +607,7 @@ async def get_topic_list(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
+    before_notebook: Callable[[], Awaitable[None]] | None = None,
 ):
     """Return the ordered topics for one video and configured language.
 
@@ -601,6 +619,7 @@ async def get_topic_list(
         ref: Source and video identity to summarize.
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
+        before_notebook: Optional step before a notebook is created.
 
     Returns:
         List of ``Topic`` objects in source order, including any cached details.
@@ -617,7 +636,11 @@ async def get_topic_list(
     """
     logger.info(f"Getting topics from {ref}")
     video, notebook = await _get_or_create_topic_list(
-        client, ref, use_youtube_audio=use_youtube_audio, config=config
+        client,
+        ref,
+        use_youtube_audio=use_youtube_audio,
+        config=config,
+        before_notebook=before_notebook,
     )
     if notebook is None:
         return video.topics
@@ -635,6 +658,7 @@ async def get_topic_details(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
+    before_notebook: Callable[[], Awaitable[None]] | None = None,
 ) -> Topic:
     """Read or generate the explanation for a single topic.
 
@@ -647,6 +671,7 @@ async def get_topic_details(
         topic_index: Zero-based index within the ordered topic list.
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
+        before_notebook: Optional step before a notebook is created.
 
     Returns:
         Copy of the selected topic with its detail.
@@ -664,7 +689,11 @@ async def get_topic_details(
         OSError: If a file operation fails.
     """
     video, notebook = await _get_or_create_topic_list(
-        client, ref, use_youtube_audio=use_youtube_audio, config=config
+        client,
+        ref,
+        use_youtube_audio=use_youtube_audio,
+        config=config,
+        before_notebook=before_notebook,
     )
     topics = _validated_topics(video.topics or [])
 
@@ -678,7 +707,10 @@ async def get_topic_details(
 
         if notebook is None:
             notebook = await _create_notebook_with_source(
-                client, ref, use_youtube_audio=use_youtube_audio
+                client,
+                ref,
+                use_youtube_audio=use_youtube_audio,
+                before_notebook=before_notebook,
             )
         prompt = _topic_prompt(
             topics, topic_index, output_language=runtime_config(config).output_language
@@ -710,6 +742,7 @@ async def get_topic_details_all(
     *,
     use_youtube_audio: bool = False,
     config: RuntimeConfig | None = None,
+    before_notebook: Callable[[], Awaitable[None]] | None = None,
 ) -> list[Topic]:
     """Return details for all topics, filling in missing explanations.
 
@@ -721,6 +754,7 @@ async def get_topic_details_all(
         ref: Source and video identity to summarize.
         use_youtube_audio: Whether to upload audio if a YouTube notebook is needed.
         config: Language and source preparation options. Defaults to runtime settings.
+        before_notebook: Optional step before a notebook is created.
 
     Returns:
         Ordered copies of the topics with their details.
@@ -737,13 +771,20 @@ async def get_topic_details_all(
         OSError: If a file operation fails.
     """
     video, notebook = await _get_or_create_topic_list(
-        client, ref, use_youtube_audio=use_youtube_audio, config=config
+        client,
+        ref,
+        use_youtube_audio=use_youtube_audio,
+        config=config,
+        before_notebook=before_notebook,
     )
     topics = _validated_topics(video.topics or [])
 
     if notebook is None and any(not topic.detail for topic in topics):
         notebook = await _create_notebook_with_source(
-            client, ref, use_youtube_audio=use_youtube_audio
+            client,
+            ref,
+            use_youtube_audio=use_youtube_audio,
+            before_notebook=before_notebook,
         )
 
     results = []

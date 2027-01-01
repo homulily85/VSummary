@@ -57,13 +57,21 @@ class _ChannelBackoff:
         return delay
 
 
+def _poll_start(channel: FollowedChannel) -> datetime:
+    """Return the time from which one server still needs a channel's streams."""
+    if channel.last_polled_at is None:
+        return channel.added_at
+    return max(channel.added_at, channel.last_polled_at - POLL_OVERLAP)
+
+
 class HolodexPoller:
-    """Queue one automatic job for each eligible stream on followed channels."""
+    """Queue eligible streams on followed channels, once for each following server."""
 
     def __init__(self, bot: "Bot"):
-        """Bind the poller to the bot's Holodex client and settings."""
+        """Bind the poller to the bot's Holodex client, settings, and server policy."""
         self.settings = bot.settings
         self.holodex = bot.holodex
+        self.policy = bot.policy
         self._backoffs: dict[tuple[str, datetime], _ChannelBackoff] = {}
 
     @property
@@ -72,9 +80,9 @@ class HolodexPoller:
         return runtime_config(self.settings)
 
     async def check_new_videos(self):
-        """Poll followed channels and queue eligible streams.
+        """Poll each followed channel once and queue its eligible streams per server.
 
-        Log individual channel failures and continue with the remaining subscriptions.
+        Log the failures of individual channels and servers, and continue with the rest.
         After a Holodex failure, skip that channel for 30 minutes, then 1, 2, 4, and at
         most 8 hours until a poll succeeds. Each poll starts before the last successful
         one, so it also finds streams missed in between.
@@ -84,59 +92,97 @@ class HolodexPoller:
         """
         polled_at = datetime.now(UTC)
         poll_started = monotonic()
-        channels = await FollowedChannel.find().to_list()
+        followers: dict[str, list[FollowedChannel]] = {}
+        for channel in await FollowedChannel.find().to_list():
+            if self.policy.serves(channel.guild_id):
+                followers.setdefault(channel.channel_id, []).append(channel)
         # Following a channel again changes its time, which starts a new backoff.
-        followed = {(channel.channel_id, channel.added_at) for channel in channels}
-        self._backoffs = {k: v for k, v in self._backoffs.items() if k in followed}
-        for channel in channels:
-            key = (channel.channel_id, channel.added_at)
+        keys = {
+            channel_id: (channel_id, max(channel.added_at for channel in channels))
+            for channel_id, channels in followers.items()
+        }
+        self._backoffs = {
+            key: backoff
+            for key, backoff in self._backoffs.items()
+            if keys.get(key[0]) == key
+        }
+        for channel_id, channels in followers.items():
+            key = keys[channel_id]
             backoff = self._backoffs.get(key)
             if backoff and poll_started + _POLL_TOLERANCE_SECONDS < backoff.retry_at:
                 continue
-            since = channel.added_at
-            if channel.last_polled_at is not None:
-                since = max(since, channel.last_polled_at - POLL_OVERLAP)
             try:
                 videos = await self.holodex.fetch_channel_videos_since(
-                    channel.channel_id,
-                    since,
+                    channel_id,
+                    min(_poll_start(channel) for channel in channels),
                     page_size=HOLODEX_PAGE_SIZE,
                 )
-                self._backoffs.pop(key, None)
-                for video in videos:
-                    if video.available_at <= channel.added_at:
-                        log_event(
-                            logger,
-                            logging.INFO,
-                            "Skipping video %s released before channel %s was added.",
-                            video.video_id,
-                            channel.channel_id,
-                            video_id=video.video_id,
-                            channel_id=channel.channel_id,
-                        )
-                        continue
-                    await self._enqueue_new_video(video, channel)
-                await channel.record_poll(polled_at)
             except HolodexError:
                 backoff = self._backoffs.setdefault(key, _ChannelBackoff())
                 delay = backoff.record_failure(poll_started)
                 logger.exception(
                     "Failed to poll channel %s; retrying in %g hours",
-                    channel.channel_id,
+                    channel_id,
                     delay / timedelta(hours=1),
                     extra={
                         "context": {
-                            "channel_id": channel.channel_id,
+                            "channel_id": channel_id,
                             "failures": backoff.failures,
                         }
                     },
                 )
+                continue
             except Exception:
                 logger.exception(
                     "Failed to poll channel %s",
-                    channel.channel_id,
-                    extra={"context": {"channel_id": channel.channel_id}},
+                    channel_id,
+                    extra={"context": {"channel_id": channel_id}},
                 )
+                continue
+            self._backoffs.pop(key, None)
+            for channel in channels:
+                try:
+                    await self._enqueue_released_videos(videos, channel)
+                    await channel.record_poll(polled_at)
+                except Exception:
+                    logger.exception(
+                        "Failed to queue videos of channel %s for server %s",
+                        channel_id,
+                        channel.guild_id,
+                        extra={
+                            "context": {
+                                "channel_id": channel_id,
+                                "guild_id": channel.guild_id,
+                            }
+                        },
+                    )
+
+    async def _enqueue_released_videos(
+        self, videos: list[HolodexVideo], channel: FollowedChannel
+    ):
+        """Queue the streams released after one server followed the channel.
+
+        Args:
+            videos: Streams read for every server that follows the channel.
+            channel: One server's subscription.
+
+        Raises:
+            ValueError: If a stream has invalid topic data.
+            pymongo.errors.PyMongoError: If a job cannot be read or saved.
+        """
+        for video in videos:
+            if video.available_at <= channel.added_at:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "Skipping video %s released before channel %s was added.",
+                    video.video_id,
+                    channel.channel_id,
+                    video_id=video.video_id,
+                    channel_id=channel.channel_id,
+                )
+                continue
+            await self._enqueue_new_video(video, channel)
 
     async def _enqueue_new_video(self, video: HolodexVideo, channel):
         """Queue a stream unless its topic is ignored.

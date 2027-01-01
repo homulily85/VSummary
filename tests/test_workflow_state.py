@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from discord_fakes import make_text_channel, reload_job
-from workers import make_auto_worker, make_worker_bot
+from workers import FakeServerPolicy, make_auto_worker, make_worker_bot
 
 import vsummary.cogs.autosummary.worker as worker_module
 from vsummary.cogs.autosummary.autosummary import Autosummary
@@ -13,6 +13,7 @@ from vsummary.cogs.autosummary.worker import AutoSummaryWorker
 from vsummary.cogs.manualsummary.manualsummary import ManualSummary
 from vsummary.model.channel import JobStatus, SummaryJob
 from vsummary.model.video import Topic
+from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.settings import RuntimeConfig
 from vsummary.util.holodex import TransientHolodexError
@@ -24,11 +25,11 @@ from vsummary.util.summarizer import (
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("channel_id", [None, "invalid", 123])
+@pytest.mark.parametrize("channel_id", [None, 123])
 async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
     cog = make_auto_worker(
         get_channel=Mock(return_value=None),
-        settings=SimpleNamespace(auto_summary_channel_id=channel_id),
+        policy=FakeServerPolicy({789: channel_id}),
     )
     job = object()
     cog._claim_next_job = AsyncMock(side_effect=[job, None])
@@ -39,7 +40,7 @@ async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
     cog._claim_next_job.assert_not_awaited()
     cog._process_pending_video.assert_not_awaited()
 
-    cog.settings.auto_summary_channel_id = 123
+    cog.bot.policy.channels[789] = 123
     cog.bot.get_channel.return_value = object()
 
     await cog.process_due_videos()
@@ -89,6 +90,9 @@ def fake_job_persistence(monkeypatch):
         return await original(cog, job)
 
     monkeypatch.setattr(AutoSummaryWorker, "_save_item", save)
+    monkeypatch.setattr(
+        SummaryJobService, "servers_with_due_jobs", AsyncMock(return_value=[789])
+    )
 
 
 def make_youtube_fallback_job(*, enabled=True, retry_count=1):
@@ -105,6 +109,7 @@ def make_youtube_fallback_job(*, enabled=True, retry_count=1):
     )
     cog._save_item = AsyncMock(return_value=True)
     job = SummaryJob.model_construct(
+        guild_id=789,
         job_type="auto",
         video_id="dQw4w9WgXcQ",
         channel_id="channel",
@@ -215,9 +220,7 @@ async def test_auto_audio_fallback_resumes_and_delivery_retries_reuse_its_output
 
     assert job.status is JobStatus.READY_TO_DELIVER
     assert job.summary_details == [Topic(name="Intro", detail="Details")]
-    assert cog.summary_service.summarize.await_args.kwargs == {
-        "use_youtube_audio": True
-    }
+    assert cog.summary_service.summarize.await_args.kwargs["use_youtube_audio"]
     assert cog.summary_service.summarize.await_args.args[0].source == "youtube"
     target.send = AsyncMock()
     await cog._process_pending_video(job)
@@ -798,15 +801,65 @@ async def test_auto_text_saved_before_cards_is_delivered_unchanged():
 @pytest.mark.asyncio
 async def test_auto_jobs_do_not_use_a_channel_in_another_server(caplog):
     cog, job = make_youtube_fallback_job()
-    cog.settings.discord_guild_id = 111
     cog._claim_next_job = AsyncMock(side_effect=[job, None])
     channel, _, _ = make_text_channel()
+    channel.guild.id = 111
     cog.bot.get_channel = lambda _: channel
 
     await cog.process_due_videos()
 
     cog._claim_next_job.assert_not_awaited()
-    assert "not in the configured server" in caplog.text
+    assert "is not in server 789" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_server_without_a_usable_channel_does_not_pause_the_others(
+    monkeypatch, caplog
+):
+    channel, _, _ = make_text_channel()
+    cog = make_auto_worker(
+        get_channel=lambda channel_id: channel if channel_id == 123 else None,
+        policy=FakeServerPolicy({789: 123, 111: 456, 222: None}),
+    )
+    monkeypatch.setattr(
+        SummaryJobService,
+        "servers_with_due_jobs",
+        AsyncMock(return_value=[111, 222, 333, 789]),
+    )
+    jobs = [object(), object()]
+    cog._claim_next_job = AsyncMock(side_effect=[*jobs, None])
+    cog._process_pending_video = AsyncMock()
+
+    await cog.process_due_videos()
+
+    assert [call.args for call in cog._claim_next_job.await_args_list] == [([789],)] * 3
+    assert [c.args[0] for c in cog._process_pending_video.await_args_list] == jobs
+    # Each problem is reported once per run, and unserved servers never are.
+    messages = [record.getMessage() for record in caplog.records]
+    assert sum("456 not found" in message for message in messages) == 1
+    assert sum("server 222" in message for message in messages) == 1
+    assert not any("333" in message for message in messages)
+
+
+@pytest.mark.asyncio
+async def test_policy_can_postpone_generation_without_using_a_retry():
+    cog, job = make_youtube_fallback_job()
+    retry_at = datetime.now(UTC) + timedelta(hours=3)
+    cog.bot.policy.before_generation.side_effect = GenerationDeferred("limit", retry_at)
+
+    async def summarize(_ref, *, before_notebook):
+        await before_notebook()
+        raise AssertionError("the policy must stop generation")
+
+    cog.summary_service.summarize = summarize
+
+    assert not await cog._generate_for_job(job)
+
+    cog.bot.policy.before_generation.assert_awaited_once_with(job)
+    assert job.status is JobStatus.QUEUED
+    assert job.next_attempt_at == retry_at
+    assert job.retry_count == 1
+    assert not job.youtube_audio_fallback
 
 
 @pytest.mark.asyncio
