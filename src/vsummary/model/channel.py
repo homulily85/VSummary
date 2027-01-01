@@ -206,6 +206,7 @@ class SummaryJob(Document):
         status: Current generation or delivery state.
         summary_details: Stored topic output associated with the job.
         last_error: Most recent recorded error, if any.
+        wait_reason: Why generation was postponed without a failure, if it last was.
         claimed_by: ID of the worker that owns the lease.
         claimed_at: UTC time when the lease was acquired.
         lease_expires_at: UTC deadline after which the lease may be reclaimed.
@@ -241,6 +242,7 @@ class SummaryJob(Document):
     status: JobStatus = JobStatus.QUEUED
     summary_details: list[Topic] = Field(default_factory=list)
     last_error: str | None = None
+    wait_reason: str | None = None
     claimed_by: str | None = None
     claimed_at: datetime | None = None
     lease_expires_at: datetime | None = None

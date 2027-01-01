@@ -1,6 +1,7 @@
 """Slash commands for manual requests and queue inspection."""
 
 import logging
+from datetime import UTC, datetime
 
 import discord
 from bson import ObjectId
@@ -13,7 +14,7 @@ from vsummary.model.channel import (
     ManualSummaryOperation,
     SummaryJob,
 )
-from vsummary.settings import runtime_config
+from vsummary.settings import RuntimeConfig, runtime_config
 from vsummary.util.audio import MediaError
 from vsummary.util.discord import send_limited, split_message
 from vsummary.util.permissions import missing_permissions
@@ -42,6 +43,38 @@ _CANCELLABLE_JOB_STATUSES = [
     JobStatus.READY_TO_DELIVER.value,
 ]
 _ACTIVE_JOB_STATUSES = [*_CANCELLABLE_JOB_STATUSES, JobStatus.DELIVERING.value]
+
+
+def _describe_progress(job: SummaryJob, config: RuntimeConfig) -> str:
+    """Describe a job's status and next attempt, including why it has not finished.
+
+    Args:
+        job: Active job to describe.
+        config: Settings with the retry limits.
+
+    Returns:
+        Discord text with the status and the next-attempt time.
+    """
+    time = discord.utils.format_dt(job.next_attempt_at, "S")
+    is_later = job.next_attempt_at > datetime.now(UTC)
+    if job.status is JobStatus.QUEUED and is_later and job.wait_reason:
+        problem = f"Waiting: {job.wait_reason}"
+    elif (
+        job.status is JobStatus.QUEUED
+        and job.retry_count
+        and job.youtube_audio_fallback
+    ):
+        problem = "Retrying with audio"
+    elif job.status is JobStatus.QUEUED and job.retry_count:
+        attempt, limit = job.retry_count + 1, config.source_retry_limit
+        problem = f"Retrying (attempt {attempt} of {limit})"
+    elif job.status is JobStatus.READY_TO_DELIVER and job.delivery_retry_count:
+        attempt, limit = job.delivery_retry_count + 1, config.delivery_retry_limit
+        problem = f"Retrying to post (attempt {attempt} of {limit})"
+    else:
+        status = job.status.value.replace("_", " ").capitalize()
+        return f"**{status}** — {time}"
+    return f"**{problem}** — {'next try ' if is_later else ''}{time}"
 
 
 async def resolve_x_status(x_input: XSpaceInput) -> VideoRef:
@@ -378,8 +411,9 @@ class Summarizer(commands.Cog):
         """Report this server's active jobs in next-attempt order.
 
         Show each job's ID, title or video ID, source URL, status, and next-attempt
-        time. Discord renders timestamps in each viewer's timezone. Split long
-        responses into Discord-sized chunks.
+        time. Explain retries and waits, but leave error details to the log. Discord
+        renders timestamps in each viewer's timezone. Split long responses into
+        Discord-sized chunks.
 
         Args:
             interaction: Discord request used to report the queue.
@@ -406,6 +440,7 @@ class Summarizer(commands.Cog):
             return
 
         jobs.sort(key=lambda job: job.next_attempt_at)
+        config = runtime_config(self.bot.settings)
         lines = ["Active jobs:"]
         for index, job in enumerate(jobs, start=1):
             kind = "Auto" if job.job_type == "auto" else "Manual"
@@ -413,11 +448,9 @@ class Summarizer(commands.Cog):
             url = build_video_url(
                 VideoRef(source=job.source, video_id=job.video_id, url=job.source_url)
             )
-            status = job.status.value.replace("_", " ").capitalize()
-            timestamp = discord.utils.format_dt(job.next_attempt_at, "S")
             lines.append(
-                f"{index}. **{kind}:** {title} — <{url}> — **{status}** — {timestamp}"
-                f" — ID `{job.id}`"
+                f"{index}. **{kind}:** {title} — <{url}> — "
+                f"{_describe_progress(job, config)} — ID `{job.id}`"
             )
 
         for chunk in split_message("\n".join(lines)):

@@ -13,9 +13,15 @@ LOGIN_RECHECK_SECONDS = 300
 
 
 class GenerationDeferred(Exception):
-    """Delay generation without consuming the job's retry budget."""
+    """Delay generation without consuming the job's retry budget.
+
+    Attributes:
+        reason: Short explanation, which ``/queue`` shows to users.
+        retry_at: UTC time of the next attempt.
+    """
 
     def __init__(self, reason: str, retry_at: datetime):
+        self.reason = reason
         self.retry_at = retry_at
         super().__init__(f"{reason}; retry at {retry_at.isoformat()}")
 

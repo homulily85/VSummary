@@ -210,6 +210,11 @@ A failed poll, for example while MongoDB is unavailable, is logged and tried aga
 the next one: 10 seconds later for manual jobs and 30 minutes later for automatic
 jobs. A saved job that cannot be read is logged and skipped, so other jobs still run.
 
+`/queue` shows the attempt number of a job that is being retried. A postponed job, for
+example while the NotebookLM quota is used up, shows its `wait_reason`, which is the
+`GenerationDeferred` reason, so keep that text suitable for users. The channel gets a
+notice only when a job finally fails.
+
 Transient source and Discord delivery failures use exponential delays of 1, 2,
 4, 8, and so on hours by default. The `retries` configuration section controls
 source/delivery limits, initial delay, and multiplier. A malformed NotebookLM topic response

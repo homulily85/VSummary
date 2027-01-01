@@ -42,7 +42,9 @@ def source_failure(
         job.status = JobStatus.QUEUED
         job.next_attempt_at = exc.retry_at
         job.last_error = str(exc)
+        job.wait_reason = exc.reason
         return False
+    job.wait_reason = None
     if isinstance(exc, AudioFallbackDisabledError):
         job.last_error = str(exc)
         return True

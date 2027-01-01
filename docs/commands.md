@@ -26,7 +26,7 @@ use each command in **Server Settings → Integrations**.
 | `/topics` | `video_url_or_id` (required) | Queues a topic-list request and posts numbered pages to the invoking channel. |
 | `/detail` | `video_url_or_id` (required), `topic_index` (optional) | Generates detailed content. Omitting `topic_index` generates every topic and posts them in a thread; providing one generates only that topic. |
 | `/deletecache` | `video_url_or_id` (required) | Deletes one video's cached topics and details across all languages.|
-| `/queue` | None | Lists active auto-summary and manual-summary jobs with their IDs. |
+| `/queue` | None | Lists active auto-summary and manual-summary jobs with their IDs. Shows when a failed job is tried again, and why a job is waiting. |
 | `/canceljob` | `job_id` (required) | Cancels an auto or manual job that is queued, generating, or ready to deliver. Copy its ID from `/queue`. |
 | `/version` | None | Displays the running bot's version. |
 | `/quota` | None | Shows the active NotebookLM account's 5h and 7d quota usage, remaining percentages, and reset times. |
