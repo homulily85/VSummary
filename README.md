@@ -40,6 +40,13 @@ transcript is ready.
 Each bot serves one server, set with `discord.guild_id` in `config.toml`. Its
 automatic summaries go to the channel set with `discord.auto_summary_channel_id`.
 
+## Known issues
+
+- **Summaries can be wrong or incomplete.** They're AI-generated, so check important
+  details against the video.
+- **Newer names can be wrong.** The bot may misidentify names that first appeared after
+  2025, such as those of new Vtubers. This may be fixed in a future release.
+
 ## Host it yourself
 
 You need a Discord application, a MongoDB database, a Holodex API key, and a separate
