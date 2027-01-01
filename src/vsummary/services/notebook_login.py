@@ -53,8 +53,8 @@ class LoginStatus:
         if self.retry_at is None:
             logger.error(
                 "NotebookLM login is not working; summaries are paused. Sign in again "
-                "with `notebooklm login`, or replace master_token.json for Docker. "
-                "Restarting the bot is not needed. Reason: %s",
+                "with `notebooklm login --master-token --account EMAIL`. For Docker, set "
+                "NOTEBOOKLM_HOME to the mounted .notebooklm directory. Restarting the bot is not needed. Reason: %s",
                 # Leave out the page text that some errors include.
                 str(exc).split(" Preview:")[0],
             )
