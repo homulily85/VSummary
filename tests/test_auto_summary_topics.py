@@ -13,6 +13,7 @@ from vsummary.util.auto_summary_topics import (
 
 def policy(topic_id: str, ignored: bool, effective_at: datetime):
     return AutoSummaryTopicPolicy.model_construct(
+        guild_id=789,
         topic_id=topic_id,
         topic_key=topic_id.casefold(),
         ignored=ignored,
@@ -29,22 +30,20 @@ def test_default_topic_ids_remain_the_initial_auto_summary_blacklist():
     }
 
 
-@pytest.mark.parametrize("ignored", [None, False, True])
+@pytest.mark.parametrize("ignored", [False, True])
 async def test_policy_query_uses_normalized_topic_and_strict_publication_cutoff(
     monkeypatch, ignored
 ):
     published_at = datetime(2026, 9, 22, 12, tzinfo=UTC)
     model = MagicMock()
     model.find.return_value.sort.return_value.first_or_none = AsyncMock(
-        return_value=None
-        if ignored is None
-        else policy("shorts", ignored, published_at)
+        return_value=policy("shorts", ignored, published_at)
     )
     monkeypatch.setattr(auto_summary_topics, "AutoSummaryTopicPolicy", model)
 
-    assert await policy_ignores_video(" SHORTS ", published_at) is bool(ignored)
+    assert await policy_ignores_video(789, " SHORTS ", published_at) is ignored
     model.find.assert_called_once_with(
-        {"topic_key": "shorts", "effective_at": {"$lt": published_at}}
+        {"guild_id": 789, "topic_key": "shorts", "effective_at": {"$lt": published_at}}
     )
     model.find.return_value.sort.assert_called_once_with("-effective_at")
 
@@ -52,14 +51,14 @@ async def test_policy_query_uses_normalized_topic_and_strict_publication_cutoff(
 async def test_missing_topic_id_is_never_ignored(monkeypatch):
     model = MagicMock()
     monkeypatch.setattr(auto_summary_topics, "AutoSummaryTopicPolicy", model)
-    assert not await policy_ignores_video(None, datetime.now(UTC))
+    assert not await policy_ignores_video(789, None, datetime.now(UTC))
     model.find.assert_not_called()
 
 
 async def test_policy_query_rejects_naive_publication_time():
     with pytest.raises(ValueError, match="timezone-aware"):
         await policy_ignores_video(
-            "shorts", datetime(2026, 9, 22, tzinfo=UTC).replace(tzinfo=None)
+            789, "shorts", datetime(2026, 9, 22, tzinfo=UTC).replace(tzinfo=None)
         )
 
 
@@ -72,36 +71,36 @@ async def test_allowing_an_unconfigured_topic_is_a_noop(monkeypatch):
     monkeypatch.setattr(auto_summary_topics, "AutoSummaryTopicPolicy", model)
 
     changed, result = await auto_summary_topics.set_auto_summary_topic_policy(
-        "unlisted", ignored=False
+        789, "unlisted", ignored=False
     )
 
     assert not changed
     assert result is None
-    model.find.assert_called_once_with({"topic_key": "unlisted"})
+    model.find.assert_called_once_with({"guild_id": 789, "topic_key": "unlisted"})
     model.find.return_value.sort.assert_called_once_with("-effective_at")
     model.assert_not_called()
 
 
-async def test_seed_reads_existing_topics_once_and_preserves_user_changes(monkeypatch):
-    from unittest.mock import MagicMock
-
-    from pymongo.errors import DuplicateKeyError
-
-    existing = policy("shorts", False, datetime.now(UTC))
+@pytest.mark.parametrize(
+    ("topic_id", "ignored"), [("SHORTS", True), ("original_song", True), ("Art", False)]
+)
+async def test_topics_without_history_use_the_default_list(
+    monkeypatch, topic_id, ignored
+):
     model = MagicMock()
-    model.find.return_value.to_list = AsyncMock(return_value=[existing])
-    model.return_value.insert = AsyncMock(
-        side_effect=[DuplicateKeyError("concurrent seed"), None, None]
+    model.find.return_value.sort.return_value.first_or_none = AsyncMock(
+        return_value=None
     )
     monkeypatch.setattr(auto_summary_topics, "AutoSummaryTopicPolicy", model)
 
-    await auto_summary_topics.ensure_default_auto_summary_topic_policies()
+    assert await policy_ignores_video(789, topic_id, datetime.now(UTC)) is ignored
 
-    model.find.assert_called_once()
-    assert set(model.find.call_args.args[0]["topic_key"]["$in"]) == {
-        topic.casefold() for topic in DEFAULT_IGNORED_TOPICS
-    }
-    assert {call.kwargs["topic_key"] for call in model.call_args_list} == {
-        topic.casefold() for topic in DEFAULT_IGNORED_TOPICS
-    } - {"shorts"}
-    assert model.return_value.insert.await_count == 3
+    # Ignoring a default topic again changes nothing, but allowing it is recorded.
+    model.return_value.insert = AsyncMock()
+    for choice in (True, False):
+        changed, _ = await auto_summary_topics.set_auto_summary_topic_policy(
+            789, topic_id, ignored=choice
+        )
+        assert changed is (choice is not ignored)
+    model.return_value.insert.assert_awaited_once()
+    assert model.call_args.kwargs["guild_id"] == 789

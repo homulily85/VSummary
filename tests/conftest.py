@@ -1,10 +1,20 @@
 """Fixtures shared across test files."""
 
+import os
+import uuid
+
 import pytest
+from beanie import init_beanie
+from pymongo import AsyncMongoClient
 from summary_fakes import FakeFollowedChannel, FakeSummaryJob, FakeVideoRecord
 
 import vsummary.util.summarizer as summarizer_util
 from vsummary.cogs.autosummary import commands, polling
+from vsummary.model.channel import (
+    AutoSummaryTopicPolicy,
+    FollowedChannel,
+    SummaryJob,
+)
 from vsummary.services.notebook_login import login_status
 
 
@@ -26,3 +36,24 @@ def fake_storage(monkeypatch):
     for module in (commands, polling):
         monkeypatch.setattr(module, "FollowedChannel", FakeFollowedChannel)
         monkeypatch.setattr(module, "SummaryJob", FakeSummaryJob)
+
+
+@pytest.fixture
+async def database():
+    """Create a disposable database, or skip without ``MONGODB_TEST_URI``."""
+    uri = os.environ.get("MONGODB_TEST_URI")
+    if not uri:
+        pytest.skip("Set MONGODB_TEST_URI to a disposable MongoDB server")
+    client = AsyncMongoClient(uri, tz_aware=True)
+    database = client["vsummary_test_" + uuid.uuid4().hex]
+    try:
+        await init_beanie(
+            database=database,
+            document_models=[SummaryJob, AutoSummaryTopicPolicy, FollowedChannel],
+        )
+        yield database
+    finally:
+        try:
+            await client.drop_database(database.name)
+        finally:
+            await client.close()

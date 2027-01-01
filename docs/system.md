@@ -37,6 +37,24 @@ else. When ready, the bot leaves other servers, unless it is not a member of the
 configured one. Discord enforces the Manage Server default on management commands,
 and admins can override it under Integrations.
 
+### Extension points
+
+`SingleServerPolicy` in `servers.py` enforces the single server. No setting turns it
+off. Another Python program can install this package and call `main.run_bot` with:
+
+- `policy`: a `ServerPolicy` that decides which servers are served, where each one's
+  automatic summaries go, and whether a job may start NotebookLM work. With
+  `guild_id = None`, commands are registered globally, for server installs only.
+- `extensions`: the modules to load instead of `bot.DEFAULT_EXTENSIONS`.
+- `extra_models`: additional Beanie documents.
+
+`ServerPolicy.before_generation` runs only when a result is not cached, after the
+NotebookLM account check and before a notebook is created. Raising
+`GenerationDeferred` postpones the job without using a retry. Retries can call it again
+for the same job, so implementations must count work by job ID. A subclass of
+`Summarizer` can override `prepare_request` to refuse a manual request before it is
+queued.
+
 ## Request workflows
 
 ### Manual requests
@@ -72,13 +90,16 @@ If Holodex fails for a channel, the poller skips that channel for 30 minutes, th
 the next successful poll finds every stream missed in between. A restart clears the
 delays.
 
+If several servers follow a channel, one Holodex read serves all of them, and each gets
+its own job. The first job fills the shared cache for the others.
+
 The worker claims automatic jobs atomically, one at a time, renews the lease while working,
 refreshes each video's Holodex topic before generation, and cancels the job
 without posting when the topic is ignored under the policy effective at the
 video's publication time. If the lookup fails or Holodex has no topic, the bot
 tries once more and then proceeds with generation if the topic is still unknown.
 Other jobs generate and persist topics, then deliver the saved chunks to
-`discord.auto_summary_channel_id`.
+the channel given by the server policy, which is `discord.auto_summary_channel_id`.
 
 A normal shutdown releases the job each worker is running, so the next start continues
 it at once. After a crash, the job waits for its 15-minute lease to expire.
@@ -133,10 +154,14 @@ automatically truncated, and coverage and length compliance depend on NotebookLM
 
 | Collection/model | Purpose | Important invariants |
 | --- | --- | --- |
-| `FollowedChannel` | Channels followed for automatic summaries. | One record per `channel_id`; `added_at` and `last_polled_at` are UTC. |
-| `AutoSummaryTopicPolicy` | Effective-dated global topic decisions. | The latest decision before a video's publication controls whether it is queued. |
-| `SummaryJob` | Automatic and user-requested generation/delivery jobs, distinguished by required `job_type` (`auto` / `manual`). | Auto-only unique `(channel_id, video_id)`; manual delivery uses `discord_channel_id`. Retry, lease, payload and chunk checkpoints share one schema. |
-| `VideoSummary` | Cached NotebookLM topics and details. | Unique `(source, video_id, output_language)` cache key; untagged legacy records are preserved. |
+| `FollowedChannel` | Channels followed for automatic summaries. | One record per `(guild_id, channel_id)`; `added_at` and `last_polled_at` are UTC. |
+| `AutoSummaryTopicPolicy` | Effective-dated topic decisions of each server. | The latest decision before a video's publication controls whether it is queued. |
+| `SummaryJob` | Automatic and user-requested generation/delivery jobs, distinguished by required `job_type` (`auto` / `manual`). | Belongs to one `guild_id`. Auto-only unique `(guild_id, channel_id, video_id)`; manual delivery uses `discord_channel_id`. Retry, lease, payload and chunk checkpoints share one schema. |
+| `VideoSummary` | Cached NotebookLM topics and details, shared by every server. | Unique `(source, video_id, output_language)` cache key; untagged legacy records are preserved. |
+
+Commands only read and change records of the server they are used in. The bot never
+adds `guild_id` to records from before version 1.8.0. Owners run `vsummary-migrate`
+(`migrate.py`) once for that; it also drops the old unique indexes.
 
 Automatic jobs normally move through:
 
@@ -226,12 +251,13 @@ thread. Failure notices are always posted in the destination channel.
 
 `util/permissions.py` lists the required permissions. `Bot.on_ready` logs the
 state of the automatic-summary and log channels. The automatic worker checks its
-channel again on every poll and claims no jobs while a permission is missing; new
-videos are still queued. `/topics` and `/detail` check the invoking channel before
+channel again on every poll and claims no jobs for a server while its channel is unset,
+missing, or lacks a permission. New videos are still queued, and other servers' jobs
+still run. `/topics` and `/detail` check the invoking channel before
 saving a job.
 
-Automatic summary topic policies are global to the bot and stored as an
-effective-dated history. The first startup seeds the former built-in blacklist:
+Automatic summary topic policies belong to a server and are stored as an
+effective-dated history. Without an earlier decision, these built-in topics are ignored:
 `Original_Song`, `membersonly`, `shorts`, and `Music_Cover`. Discord server
 integrations control access to `/addignoredtopic`, `/removeignoredtopic`, and
 `/listignoredtopics`. A policy is selected using the video's publication

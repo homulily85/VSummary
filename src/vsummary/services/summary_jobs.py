@@ -59,8 +59,33 @@ class SummaryJobService:
         """
         return {"_id": job.id, "job_type": self.job_type, "claimed_by": self.worker_id}
 
+    async def servers_with_due_jobs(self) -> list[int]:
+        """List the servers that have unfinished jobs to run now.
+
+        Raises:
+            pymongo.errors.PyMongoError: If MongoDB cannot read the jobs.
+        """
+        return await SummaryJob.get_pymongo_collection().distinct(
+            "guild_id",
+            {
+                "job_type": self.job_type,
+                "status": {
+                    "$in": [
+                        JobStatus.QUEUED.value,
+                        JobStatus.GENERATING.value,
+                        JobStatus.READY_TO_DELIVER.value,
+                        JobStatus.DELIVERING.value,
+                    ]
+                },
+                "next_attempt_at": {"$lte": datetime.now(UTC)},
+            },
+        )
+
     async def claim_next_job(
-        self, busy_videos: Collection[tuple[str, str]] = ()
+        self,
+        busy_videos: Collection[tuple[str, str]] = (),
+        *,
+        guild_ids: Collection[int] | None = None,
     ) -> SummaryJob | None:
         """Claim the job this worker should run next.
 
@@ -71,6 +96,7 @@ class SummaryJobService:
         Args:
             busy_videos: Source and ID of videos whose jobs should not start generating
                 yet. Their saved results can still be posted.
+            guild_ids: Servers whose jobs may run, or ``None`` for every server.
 
         Returns:
             Claimed job in its generation or delivery phase, or ``None`` if none is due.
@@ -82,7 +108,9 @@ class SummaryJobService:
             (JobStatus.READY_TO_DELIVER, JobStatus.DELIVERING, ()),
             (JobStatus.QUEUED, JobStatus.GENERATING, busy_videos),
         ):
-            while record := await self._claim_record(waiting, active, skipped):
+            while record := await self._claim_record(
+                waiting, active, skipped, guild_ids
+            ):
                 try:
                     return SummaryJob.model_validate(record)
                 except ValidationError as exc:
@@ -103,6 +131,7 @@ class SummaryJobService:
         waiting: JobStatus,
         active: JobStatus,
         skipped_videos: Collection[tuple[str, str]],
+        guild_ids: Collection[int] | None,
     ) -> dict | None:
         """Atomically lease the longest-due record in one phase.
 
@@ -110,6 +139,7 @@ class SummaryJobService:
             waiting: Status of jobs waiting for the phase.
             active: Status of jobs in the phase, reclaimed once their lease expires.
             skipped_videos: Source and ID of videos whose jobs are left alone.
+            guild_ids: Servers whose jobs may run, or ``None`` for every server.
 
         Returns:
             Updated record, or ``None`` if no job is due.
@@ -132,6 +162,8 @@ class SummaryJobService:
                 },
             ],
         }
+        if guild_ids is not None:
+            query["guild_id"] = {"$in": list(guild_ids)}
         if skipped_videos:
             query["$nor"] = [
                 {"source": source, "video_id": video_id}

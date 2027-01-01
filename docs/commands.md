@@ -14,9 +14,10 @@ reply privately with the missing permissions and queue nothing. `/detail` withou
 `topic_index` also needs **Create Public Threads** and **Send Messages in Threads**.
 
 Commands work only in the server set by `discord.guild_id`, not in direct messages.
-`/addchannel`, `/removechannel`, `/addignoredtopic`, `/removeignoredtopic`,
-`/deletecache`, and `/canceljob` require **Manage Server** by default. Admins can
-change who may use each command in **Server Settings → Integrations**.
+`/addchannel`, `/removechannel`, `/addignoredtopic`, `/removeignoredtopic`, and
+`/deletecache` require **Manage Server** by default. Every member can use the other
+commands, including `/canceljob`, which cancels anyone's job. Admins can change who may
+use each command in **Server Settings → Integrations**.
 
 ## Manual summaries
 

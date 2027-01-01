@@ -3,17 +3,19 @@
 Each test uses and removes its own randomly named test database.
 """
 
-import os
-import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from beanie import init_beanie
-from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError
-from workers import make_auto_worker, make_manual_worker, make_worker_bot
+from summary_fakes import auto_job
+from workers import (
+    FakeServerPolicy,
+    make_auto_worker,
+    make_manual_worker,
+    make_worker_bot,
+)
 
 from vsummary.cogs.autosummary.polling import HolodexPoller
 from vsummary.model.channel import (
@@ -30,41 +32,9 @@ from vsummary.util.auto_summary_topics import (
 from vsummary.util.video import VideoRef
 
 
-@pytest.fixture
-async def database():
-    uri = os.environ.get("MONGODB_TEST_URI")
-    if not uri:
-        pytest.skip("Set MONGODB_TEST_URI to a disposable MongoDB server")
-    client = AsyncMongoClient(uri, tz_aware=True)
-    database = client["vsummary_test_" + uuid.uuid4().hex]
-    try:
-        await init_beanie(
-            database=database,
-            document_models=[SummaryJob, AutoSummaryTopicPolicy, FollowedChannel],
-        )
-        yield database
-    finally:
-        try:
-            await client.drop_database(database.name)
-        finally:
-            await client.close()
-
-
-def auto_job():
-    now = datetime.now(UTC).replace(microsecond=0)
-    return SummaryJob(
-        job_type="auto",
-        video_id="video",
-        channel_id="UC1",
-        channel_name="Name",
-        title="Title",
-        available_at=now,
-        next_attempt_at=now,
-    )
-
-
 def manual_job(**values):
     return SummaryJob(
+        guild_id=789,
         job_type="manual",
         video_id="video",
         discord_channel_id=123,
@@ -79,6 +49,7 @@ async def test_summary_job_uniqueness_applies_only_to_auto_jobs(database):
     await auto_job().insert()
     await manual_job().insert()
     await manual_job().insert()
+    await auto_job(guild_id=111).insert()
     with pytest.raises(DuplicateKeyError):
         await auto_job().insert()
 
@@ -147,19 +118,26 @@ async def test_ignored_topics_use_latest_policy_per_topic(database):
     await AutoSummaryTopicPolicy.insert_many(
         [
             AutoSummaryTopicPolicy(
-                topic_key=key, topic_id=display, ignored=ignored, effective_at=at
+                guild_id=guild_id,
+                topic_key=key,
+                topic_id=display,
+                ignored=ignored,
+                effective_at=at,
             )
-            for key, display, ignored, at in [
-                ("shorts", "shorts", False, later),
-                ("shorts", "SHORTS", True, initial),
-                ("music", "Music", True, later),
-                ("music", "music", False, initial),
-                ("art", "Art", True, initial),
+            for guild_id, key, display, ignored, at in [
+                (789, "shorts", "shorts", False, later),
+                (789, "shorts", "SHORTS", True, initial),
+                (789, "music", "Music", True, later),
+                (789, "music", "music", False, initial),
+                (789, "art", "Art", True, initial),
+                (111, "games", "Games", True, initial),
             ]
         ]
     )
 
-    assert await get_ignored_auto_summary_topics() == ["Art", "Music"]
+    defaults = ["Music_Cover", "Original_Song", "membersonly"]
+    assert await get_ignored_auto_summary_topics(789) == ["Art", "Music", *defaults]
+    assert await get_ignored_auto_summary_topics(111) == ["Games", *defaults, "shorts"]
 
 
 async def test_video_topic_policy_uses_latest_transition_before_publication(database):
@@ -168,13 +146,17 @@ async def test_video_topic_policy_uses_latest_transition_before_publication(data
     ignored_again = allowed + timedelta(days=1)
     # Insert out of order to ensure the query selects by effective_at.
     for topic, ignored, at in [
-        ("shorts", True, ignored_again),
-        ("shorts", True, initial),
-        ("shorts", False, allowed),
+        ("chat", True, ignored_again),
+        ("chat", True, initial),
+        ("chat", False, allowed),
         ("music", True, initial),
     ]:
         await AutoSummaryTopicPolicy(
-            topic_id=topic, topic_key=topic, ignored=ignored, effective_at=at
+            guild_id=789,
+            topic_id=topic,
+            topic_key=topic,
+            ignored=ignored,
+            effective_at=at,
         ).insert()
 
     for published_at, expected in [
@@ -186,8 +168,9 @@ async def test_video_topic_policy_uses_latest_transition_before_publication(data
         (ignored_again, False),
         (ignored_again + timedelta(seconds=1), True),
     ]:
-        assert await policy_ignores_video(" SHORTS ", published_at) is expected
-    assert not await policy_ignores_video("unknown", ignored_again)
+        assert await policy_ignores_video(789, " Chat ", published_at) is expected
+    assert not await policy_ignores_video(789, "unknown", ignored_again)
+    assert not await policy_ignores_video(111, "chat", ignored_again)
 
 
 @pytest.mark.parametrize("status", [JobStatus.GENERATING, JobStatus.DELIVERING])
@@ -251,7 +234,12 @@ async def test_later_polls_read_one_page_and_still_find_late_streams(
     now = datetime.now(UTC).replace(microsecond=0)
     # A record saved before polls were remembered.
     await database.FollowedChannel.insert_one(
-        {"channel_id": "UC1", "name": "Name", "added_at": now - timedelta(days=200)}
+        {
+            "guild_id": 789,
+            "channel_id": "UC1",
+            "name": "Name",
+            "added_at": now - timedelta(days=200),
+        }
     )
     started = {f"video-{day}": now - timedelta(days=day) for day in range(1, 121)}
     offsets = []
@@ -293,7 +281,7 @@ async def test_later_polls_read_one_page_and_still_find_late_streams(
 async def test_recording_a_poll_does_not_restore_a_removed_channel(database):
     now = datetime.now(UTC).replace(microsecond=0)
     channel = await FollowedChannel(
-        channel_id="UC1", name="Name", added_at=now
+        guild_id=789, channel_id="UC1", name="Name", added_at=now
     ).insert()
     await channel.record_poll(now)
     assert (await FollowedChannel.get(channel.id)).last_polled_at == now
@@ -301,3 +289,47 @@ async def test_recording_a_poll_does_not_restore_a_removed_channel(database):
     await FollowedChannel.find_one({"channel_id": "UC1"}).delete()
     await channel.record_poll(now)
     assert await FollowedChannel.count() == 0
+
+
+async def test_servers_following_one_channel_each_get_a_job(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+    for guild_id in (1, 2):
+        await FollowedChannel(
+            guild_id=guild_id,
+            channel_id="UC1",
+            name="Name",
+            added_at=now - timedelta(days=1),
+        ).insert()
+    video = holodex.HolodexVideo("video", "Title", None, now, "Name")
+    fetch = AsyncMock(return_value=[video])
+    policy = FakeServerPolicy({1: None, 2: None})
+    bot = make_worker_bot(
+        policy=policy, holodex=AsyncMock(fetch_channel_videos_since=fetch)
+    )
+
+    for _ in range(2):
+        await HolodexPoller(bot).check_new_videos()
+
+    assert fetch.await_count == 2
+    jobs = await SummaryJob.find().to_list()
+    assert sorted(job.guild_id for job in jobs) == [1, 2]
+
+
+async def test_auto_worker_leaves_jobs_of_servers_without_a_channel(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+    for guild_id, minutes in ((1, 3), (2, 2), (3, -60)):
+        job = auto_job(guild_id=guild_id)
+        job.next_attempt_at = now - timedelta(minutes=minutes)
+        await job.insert()
+    worker = make_auto_worker(
+        policy=FakeServerPolicy({1: None, 2: 123, 3: 123}),
+        get_channel=lambda _: object(),
+    )
+    worker._process_pending_video = AsyncMock()
+    assert sorted(await worker.jobs.servers_with_due_jobs()) == [1, 2]
+
+    await worker.process_due_videos()
+
+    processed = [c.args[0] for c in worker._process_pending_video.await_args_list]
+    assert [job.guild_id for job in processed] == [2]
+    assert (await SummaryJob.find_one({"guild_id": 1})).status is JobStatus.QUEUED

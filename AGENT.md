@@ -84,16 +84,19 @@ Rules of thumb:
 
 ```
 src/vsummary/
-├── main.py              # process entry point; loads settings and owns resources
+├── main.py              # process entry point; run_bot owns external resources
+├── migrate.py           # vsummary-migrate: assigns old records to a server
+├── servers.py           # ServerPolicy and the default single-server policy
 ├── settings.py          # validated runtime configuration and .env loading
 ├── logging.py           # console, file, and queued Discord logging
-├── bot.py               # Bot subclass, server lock, cog loading, shutdown
+├── bot.py               # Bot subclass, server checks, cog loading, shutdown
 ├── cogs/                # Discord adapters and workers
 │   ├── misc/
 │   │   ├── quota.py     # reports the active NotebookLM account's quota
 │   │   └── version.py   # reports the running bot version
 │   ├── summarizer/
-│   │   └── summarizer.py # /topics, /detail, /queue, /canceljob, /deletecache
+│   │   ├── summarizer.py # /topics, /detail, /queue, /canceljob
+│   │   └── cache.py     # /deletecache
 │   ├── manualsummary/
 │   │   └── manualsummary.py # worker for queued /topics and /detail jobs
 │   └── autosummary/
@@ -128,12 +131,14 @@ src/vsummary/
     └── youtube.py         # YouTube URL/ID normalization and validation
 
 tests/                     # focused files are named after the module they cover
-├── conftest.py              # fake_storage fixture (in-memory MongoDB documents)
+├── conftest.py              # fake_storage and database (real MongoDB) fixtures
 ├── workers.py               # builds workers with their real constructors
 ├── discord_fakes.py         # interactions, channels, and threads
 ├── summary_fakes.py         # NotebookLM client, documents, and jobs
 ├── test_commands.py         # summary, queue, and cache slash commands
-├── test_startup.py          # startup, server lock, and readiness checks
+├── test_startup.py          # startup, server checks, and readiness checks
+├── test_servers.py          # the single-server policy
+├── test_migrate.py          # vsummary-migrate; partly needs MONGODB_TEST_URI
 ├── test_autosummary.py      # channel/topic commands, polling, automatic jobs
 ├── test_notebooklm.py       # topic and detail generation, cache, and uploads
 ├── test_summary_workers.py  # behavior shared by both summary workers
@@ -150,20 +155,30 @@ Notes for agents:
 - `__pycache__` directories and `*.egg-info` are build artifacts — never
   edit or commit meaningful changes there; they're regenerated automatically.
 - New Discord features should be added as new cogs under `src/vsummary/cogs/`
-  and registered/loaded in `bot.py`.
+  and added to `DEFAULT_EXTENSIONS` in `bot.py`.
 - Data models backed by MongoDB go in `src/vsummary/model/` as Beanie
   `Document` subclasses. `main.py` registers `FollowedChannel`,
   `AutoSummaryTopicPolicy`, `SummaryJob`, and `VideoSummary` with `beanie.init_beanie(...)` during startup.
 - Canonical collections are `FollowedChannel`, `SummaryJob`, `VideoSummary`,
   and `AutoSummaryTopicPolicy`. No compatibility model aliases remain.
+- `FollowedChannel`, `AutoSummaryTopicPolicy`, and `SummaryJob` require `guild_id`.
+  Filter every command's reads and writes by `interaction.guild_id`. `VideoSummary` is
+  shared by all servers. Never add `guild_id` to old records at startup; owners run
+  `vsummary-migrate` themselves.
+- Ask `bot.policy` (`servers.py`) anything that depends on the server instead of reading
+  `discord_guild_id` or `auto_summary_channel_id` from the configuration. Only
+  `SingleServerPolicy` and `vsummary-migrate` use the configured server; `bot.py` also
+  reads the channel for its readiness report. Other programs rely on `ServerPolicy`,
+  `run_bot`, `DEFAULT_EXTENSIONS`, and `Summarizer.prepare_request`, so keep them stable.
+- Built-in ignored topics come from code, not from stored records.
 - `SummaryJob.job_type` is required (`auto` or `manual`). Auto jobs use
   `channel_id` for the YouTube channel; manual jobs use `discord_channel_id`
   for delivery. Every worker claim and write must filter its job type.
 - `VideoSummary` has a unique `(source, video_id, output_language)` index. Its
   language key is stripped and case-folded. Untagged records remain separate
   and are never selected for new generation.
-- `SummaryJob` has a partial unique `(channel_id, video_id)` index for auto jobs
-  and `(job_type, status, next_attempt_at)` plus lease indexes. Do not bypass
+- `SummaryJob` has a partial unique `(guild_id, channel_id, video_id)` index for auto
+  jobs and `(guild_id, status)`, `(job_type, status, next_attempt_at)`, and lease indexes. Do not bypass
   these constraints with check-then-insert logic.
 - `/deletecache video_url_or_id:<URL-or-ID>` clears all language caches and untagged legacy
   records for exactly one `(source, video_id)`. Keep database deletion in
@@ -353,8 +368,10 @@ Key points an agent should know before touching `util/summarizer.py`:
   runs parallel to `delivery_chunks`; jobs without headings use the plain-text path.
   Save `thread_starter_id` before creating a thread so retries reuse it. Never fall
   back to posting details in the channel when thread permissions are missing.
-- Commands are synced to the configured server only, never globally. Commands that
-  change shared state need `@app_commands.default_permissions(manage_guild=True)`;
+- `SingleServerPolicy` syncs commands to the configured server only, never globally.
+  Commands that change shared state need
+  `@app_commands.default_permissions(manage_guild=True)`, except `/canceljob`, which is
+  deliberately open to every member;
   do not add in-code role checks, which would override admins' Integrations rules.
 - Required Discord permissions are defined in `util/permissions.py`. Update it and
   `docs/installation.md` when a result needs a new permission.

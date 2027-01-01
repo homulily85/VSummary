@@ -63,6 +63,7 @@ class FakeInteraction:
         self.response = FakeResponse()
         self.followup = FakeFollowup()
         self.edited_views = []
+        self.guild_id = 789
         self.channel_id = 123
         self.channel = Mock(spec=discord.TextChannel)
         self.app_permissions = discord.Permissions.all()

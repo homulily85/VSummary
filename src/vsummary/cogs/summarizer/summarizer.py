@@ -1,4 +1,4 @@
-"""Slash commands for manual requests, queue inspection, and cache management."""
+"""Slash commands for manual requests and queue inspection."""
 
 import logging
 
@@ -23,7 +23,6 @@ from vsummary.util.video import (
     build_video_url,
     parse_non_space_video_source,
 )
-from vsummary.util.video_cache import delete_cached_summary
 from vsummary.util.x_space import (
     XPostWithoutSpaceError,
     XSpaceInput,
@@ -43,7 +42,7 @@ _CANCELLABLE_JOB_STATUSES = [
 _ACTIVE_JOB_STATUSES = [*_CANCELLABLE_JOB_STATUSES, JobStatus.DELIVERING.value]
 
 
-async def _resolve_x_status(x_input: XSpaceInput) -> VideoRef:
+async def resolve_x_status(x_input: XSpaceInput) -> VideoRef:
     """Resolve a status post to an archived Space or generic media.
 
     Args:
@@ -85,51 +84,51 @@ async def _resolve_manual_source(value: str) -> VideoRef:
     if x_input is None:
         return parse_non_space_video_source(value)
     if x_input.kind is XSpaceInputKind.STATUS:
-        return await _resolve_x_status(x_input)
+        return await resolve_x_status(x_input)
     return await resolve_parsed_x_space(x_input)
 
 
-async def _resolve_cached_source(value: str) -> VideoRef:
-    """Resolve a reference for locating existing summary caches.
-
-    Direct Space URLs supply their cache ID without a remote replay check. X posts still
-    require resolution.
-
-    Args:
-        value: Media URL or bare YouTube video ID.
-
-    Returns:
-        Source reference used to select cache records.
-
-    Raises:
-        ValueError: If local parsing rejects the media input.
-        XSpaceResolutionError: If a status post cannot be resolved and a direct link is
-            needed.
-    """
-    x_input = parse_x_space_input(value)
-    if x_input is None:
-        return parse_non_space_video_source(value)
-    if x_input.kind is XSpaceInputKind.SPACE:
-        return VideoRef(source="x_space", video_id=x_input.input_id)
-    try:
-        return await _resolve_x_status(x_input)
-    except XSpaceResolutionError as exc:
-        raise XSpaceResolutionError(
-            "Could not resolve this X post. Use the direct X Space URL "
-            "to delete its cached summary."
-        ) from exc
+class RequestRefused(ValueError):
+    """Refuse a manual request with a message for the user."""
 
 
 class Summarizer(commands.Cog):
-    """Handle manual summary requests, queue inspection, and cache deletion."""
+    """Handle manual summary requests, queue inspection, and cancellation."""
 
     def __init__(self, bot):
         """Initialize the slash-command cog.
 
         Args:
-            bot: Discord bot providing the job worker, cache lock, and send limiter.
+            bot: Discord bot providing the job worker, video locks, and send limiter.
         """
         self.bot = bot
+
+    async def prepare_request(
+        self,
+        interaction: discord.Interaction,
+        value: str,
+        operation: ManualSummaryOperation,
+        topic_index: int | None,
+    ) -> VideoRef:
+        """Resolve a request's recording before its job is queued.
+
+        Subclasses can override this to accept fewer sources or refuse a request.
+
+        Args:
+            interaction: Deferred command, which identifies the server and user.
+            value: Media URL or bare YouTube video ID.
+            operation: Requested output.
+            topic_index: Zero-based topic index for a single-topic request.
+
+        Returns:
+            Normalized source reference for the worker.
+
+        Raises:
+            RequestRefused: If the request may not be queued.
+            ValueError: If the media input is not supported.
+            XSpaceResolutionError: If an X link has no usable replay.
+        """
+        return await _resolve_manual_source(value)
 
     async def _refuse_channel(
         self, interaction: discord.Interaction, *, opens_thread: bool
@@ -220,17 +219,22 @@ class Summarizer(commands.Cog):
             return
 
         try:
-            ref = await _resolve_manual_source(video_url_or_id)
+            operation = ManualSummaryOperation.TOPICS
+            ref = await self.prepare_request(
+                interaction, video_url_or_id, operation, None
+            )
             # Check first, because the worker may start this job before the reply.
             busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
             await self.bot.get_cog("ManualSummary").enqueue(
+                guild_id=interaction.guild_id,
                 ref=ref,
-                operation=ManualSummaryOperation.TOPICS,
+                operation=operation,
                 channel_id=interaction.channel_id,
                 requester_id=interaction.user.id,
             )
             await self._confirm_queued(interaction, ref, "topics are", busy=busy)
         except (
+            RequestRefused,
             UnsupportedVideoSource,
             XSpaceResolutionError,
             MediaError,
@@ -275,23 +279,28 @@ class Summarizer(commands.Cog):
             return
 
         try:
-            ref = await _resolve_manual_source(video_url_or_id)
             operation = (
                 ManualSummaryOperation.DETAIL_ALL
                 if topic_index is None
                 else ManualSummaryOperation.DETAIL_ONE
             )
+            job_topic_index = None if topic_index is None else topic_index - 1
+            ref = await self.prepare_request(
+                interaction, video_url_or_id, operation, job_topic_index
+            )
             # Check first, because the worker may start this job before the reply.
             busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
             await self.bot.get_cog("ManualSummary").enqueue(
+                guild_id=interaction.guild_id,
                 ref=ref,
                 operation=operation,
-                topic_index=None if topic_index is None else topic_index - 1,
+                topic_index=job_topic_index,
                 channel_id=interaction.channel_id,
                 requester_id=interaction.user.id,
             )
             await self._confirm_queued(interaction, ref, "summary is", busy=busy)
         except (
+            RequestRefused,
             UnsupportedVideoSource,
             XSpaceResolutionError,
             MediaError,
@@ -301,62 +310,11 @@ class Summarizer(commands.Cog):
             )
 
     @app_commands.command(
-        name="deletecache",
-        description="Delete a video's cached topics and details in all languages.",
-    )
-    @app_commands.describe(
-        video_url_or_id="A YouTube ID or the URL of the cached video or audio item."
-    )
-    @app_commands.default_permissions(manage_guild=True)
-    async def deletecache(self, interaction: discord.Interaction, video_url_or_id: str):
-        """Clear cached summaries for one video and report the result privately.
-
-        Hold the per-video lock during deletion. The follow-up reports the number of
-        documents deleted, an invalid input, or a database failure.
-
-        Args:
-            interaction: Discord request used for the ephemeral response.
-            video_url_or_id: YouTube ID or URL identifying the media to clear.
-
-        Raises:
-            discord.HTTPException: If deferral or the follow-up fails.
-            discord.InteractionResponded: If the interaction was already answered.
-        """
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        try:
-            ref = await _resolve_cached_source(video_url_or_id)
-        except ValueError as exc:
-            await send_limited(
-                self.bot, interaction.followup.send, str(exc), ephemeral=True
-            )
-            return
-
-        try:
-            async with self.bot.video_work.for_video(ref):
-                deleted_count = await delete_cached_summary(ref)
-        except PyMongoError:
-            logger.exception(
-                "Could not delete cached summary for %s:%s.", ref.source, ref.video_id
-            )
-            message = "Could not delete the cached summary. Please try again."
-        else:
-            if deleted_count:
-                noun = "record" if deleted_count == 1 else "records"
-                message = (
-                    f"Deleted {deleted_count} cached summary {noun} for this video "
-                    "across all languages."
-                )
-            else:
-                message = "No cached summary found for this video."
-        await send_limited(self.bot, interaction.followup.send, message, ephemeral=True)
-
-    @app_commands.command(
         name="canceljob", description="Cancel a summary job before delivery starts."
     )
     @app_commands.describe(job_id="The job ID shown in /queue.")
-    @app_commands.default_permissions(manage_guild=True)
     async def canceljob(self, interaction: discord.Interaction, job_id: str):
-        """Cancel one queued, generating, or ready-to-deliver summary job."""
+        """Cancel one of this server's jobs before its delivery starts."""
         await interaction.response.defer(thinking=True, ephemeral=True)
         job_id = job_id.strip()
         if not ObjectId.is_valid(job_id):
@@ -372,7 +330,11 @@ class Summarizer(commands.Cog):
         try:
             # Revoke any worker lease so it cannot renew or overwrite cancellation.
             result = await SummaryJob.get_pymongo_collection().update_one(
-                {"_id": object_id, "status": {"$in": _CANCELLABLE_JOB_STATUSES}},
+                {
+                    "_id": object_id,
+                    "guild_id": interaction.guild_id,
+                    "status": {"$in": _CANCELLABLE_JOB_STATUSES},
+                },
                 {
                     "$set": {
                         "status": JobStatus.CANCELLED.value,
@@ -397,7 +359,7 @@ class Summarizer(commands.Cog):
 
     @app_commands.command(name="queue", description="List videos awaiting a summary.")
     async def queue(self, interaction: discord.Interaction):
-        """Report active automatic and manual jobs in next-attempt order.
+        """Report this server's active jobs in next-attempt order.
 
         Show each job's ID, title or video ID, source URL, status, and next-attempt
         time. Discord renders timestamps in each viewer's timezone. Split long
@@ -413,7 +375,10 @@ class Summarizer(commands.Cog):
             UnsupportedVideoSource: If a stored job cannot be turned into a media URL.
         """
         await interaction.response.defer(thinking=True, ephemeral=True)
-        query = {"status": {"$in": _ACTIVE_JOB_STATUSES}}
+        query = {
+            "guild_id": interaction.guild_id,
+            "status": {"$in": _ACTIVE_JOB_STATUSES},
+        }
         jobs = await SummaryJob.find(query).to_list()
         if not jobs:
             await send_limited(
@@ -446,7 +411,7 @@ class Summarizer(commands.Cog):
 
 
 async def setup(bot):
-    """Register the manual request and cache-management commands.
+    """Register the manual request and queue commands.
 
     Args:
         bot: Discord bot receiving the cog.

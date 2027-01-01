@@ -1,6 +1,7 @@
 """Composition and lifecycle of the Discord client and its shared services."""
 
 import logging
+from collections.abc import Sequence
 
 import discord
 from discord import app_commands
@@ -8,6 +9,7 @@ from discord.ext import commands
 from notebooklm import NotebookLMClient
 
 from vsummary.logging import DiscordLogHandler, log_event
+from vsummary.servers import ServerPolicy, SingleServerPolicy
 from vsummary.settings import Settings, SettingsError, runtime_config
 from vsummary.util.discord import DiscordMessageRateLimiter
 from vsummary.util.holodex import HolodexClient
@@ -21,15 +23,24 @@ from vsummary.util.video_work import VideoWorkCoordinator
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_EXTENSIONS = (
+    "vsummary.cogs.misc.version",
+    "vsummary.cogs.misc.quota",
+    "vsummary.cogs.manualsummary.manualsummary",
+    "vsummary.cogs.summarizer.summarizer",
+    "vsummary.cogs.summarizer.cache",
+    "vsummary.cogs.autosummary.autosummary",
+)
+
 
 class ServerCommandTree(app_commands.CommandTree["Bot"]):
-    """Run application commands only in the bot's configured server."""
+    """Run application commands only in servers that the bot serves."""
 
     async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
         """Refuse commands from direct messages and other servers.
 
-        Commands are registered for one server, so this only catches global commands
-        left by an earlier version until Discord removes them.
+        With one server, this only catches global commands left by an earlier version
+        until Discord removes them.
 
         Args:
             interaction: Incoming application command.
@@ -40,11 +51,10 @@ class ServerCommandTree(app_commands.CommandTree["Bot"]):
         Raises:
             discord.HTTPException: If the refusal cannot be sent.
         """
-        guild_id = self.client.guild_id
-        if guild_id is not None and interaction.guild_id == guild_id:
+        if self.client.policy.serves(interaction.guild_id):
             return True
         await interaction.response.send_message(
-            "This bot only works in the server it was set up for.", ephemeral=True
+            "This bot only works in a server it was set up for.", ephemeral=True
         )
         return False
 
@@ -52,13 +62,14 @@ class ServerCommandTree(app_commands.CommandTree["Bot"]):
 class Bot(commands.Bot):
     """Host the Discord extensions and provide their shared application services.
 
-    One bot serves one server. Its database and NotebookLM account hold that server's
-    data, so it leaves any other server.
+    The server policy decides where the bot works. It leaves any other server. By
+    default, it serves only the server set by ``discord.guild_id``.
 
     Attributes:
         notebook_client: Authenticated NotebookLM client supplied by the application.
         settings: Injected settings or ``None`` when using runtime defaults.
-        guild_id: ID of the only server the bot serves.
+        policy: Decides which servers the bot serves and how.
+        startup_extensions: Modules loaded at startup, which provide the commands and workers.
         holodex: Shared Holodex client managed by the application.
         summary_service: NotebookLM summary generator and cache interface.
         discord_log_handler: Optional sink started when Discord is ready.
@@ -73,6 +84,8 @@ class Bot(commands.Bot):
         *,
         holodex: HolodexClient,
         discord_log_handler: DiscordLogHandler | None = None,
+        policy: ServerPolicy | None = None,
+        extensions: Sequence[str] = DEFAULT_EXTENSIONS,
     ):
         """Initialize Discord and compose the services used by the cogs.
 
@@ -81,14 +94,33 @@ class Bot(commands.Bot):
             settings: Application settings. When omitted, use the runtime defaults.
             holodex: Shared Holodex client managed by the caller.
             discord_log_handler: Optional handler for forwarding log events to Discord.
+            policy: Server policy. When omitted, serve only the configured server.
+            extensions: Modules to load. When omitted, load every built-in feature.
+
+        Raises:
+            SettingsError: If the policy is omitted and no server is configured.
         """
+        self.policy = policy or SingleServerPolicy(runtime_config(settings))
+        self.startup_extensions = extensions
         intents = discord.Intents.default()
         # Slash commands arrive as interactions, so the bot never reads messages.
         intents.messages = False
-        super().__init__(command_prefix=(), intents=intents, tree_cls=ServerCommandTree)
+        options = {}
+        if self.policy.guild_id is None:
+            # Global commands must exclude user installs and direct messages.
+            options = {
+                "allowed_installs": app_commands.AppInstallationType(
+                    guild=True, user=False
+                ),
+                "allowed_contexts": app_commands.AppCommandContext(
+                    guild=True, dm_channel=False, private_channel=False
+                ),
+            }
+        super().__init__(
+            command_prefix=(), intents=intents, tree_cls=ServerCommandTree, **options
+        )
         self.notebook_client = notebook_client
         self.settings = settings
-        self.guild_id = runtime_config(settings).discord_guild_id
         self.holodex = holodex
         self.summary_service = NotebookLMSummaryService(
             notebook_client, config=runtime_config(settings)
@@ -118,22 +150,23 @@ class Bot(commands.Bot):
         if self.discord_log_handler is not None:
             await self.discord_log_handler.start(self)
         self._report_channel_permissions()
-        if all(guild.id != self.guild_id for guild in self.guilds):
+        guild_id = self.policy.guild_id
+        if guild_id is not None and all(guild.id != guild_id for guild in self.guilds):
             # Leave nothing in case the configured ID is wrong.
             logger.error(
-                "The bot is not a member of the configured server %s.", self.guild_id
+                "The bot is not a member of the configured server %s.", guild_id
             )
             return
         for guild in tuple(self.guilds):
             await self._leave_other_server(guild)
 
     async def on_guild_join(self, guild: discord.Guild):
-        """Leave a newly joined server unless it is the configured one."""
+        """Leave a newly joined server unless the bot serves it."""
         await self._leave_other_server(guild)
 
     async def _leave_other_server(self, guild: discord.Guild):
         """Leave a server that this bot does not serve, logging any failure."""
-        if self.guild_id is None or guild.id == self.guild_id:
+        if self.policy.serves(guild.id):
             return
         try:
             await guild.leave()
@@ -141,7 +174,7 @@ class Bot(commands.Bot):
             logger.error("Could not leave server %s: %s", guild.id, exc)
         else:
             logger.warning(
-                "Left server %s (%s): not the configured server.", guild.id, guild.name
+                "Left server %s (%s): this bot does not serve it.", guild.id, guild.name
             )
 
     def _report_channel_permissions(self):
@@ -161,7 +194,7 @@ class Bot(commands.Bot):
             level = logging.ERROR
             if channel is None:
                 outcome = "was not found"
-            elif not in_configured_server(channel, self.guild_id):
+            elif not in_configured_server(channel, self.policy.guild_id):
                 outcome = "is not in the configured server"
             elif missing:
                 outcome = f"is missing required permissions: {', '.join(missing)}"
@@ -185,37 +218,32 @@ class Bot(commands.Bot):
             )
 
     async def setup_hook(self):
-        """Load the extensions and register their commands in the configured server.
+        """Load the extensions and register their commands.
 
-        Server commands are unavailable in direct messages. An empty global sync
-        removes commands registered by earlier versions.
+        For one server, register them only there. An empty global sync removes commands
+        registered by earlier versions. Otherwise, register them globally. Either way,
+        they are unavailable in direct messages.
 
         Raises:
-            SettingsError: If the server is not configured or cannot be reached.
+            SettingsError: If the configured server cannot be reached.
             discord.ext.commands.ExtensionError: If an extension cannot be loaded.
             discord.HTTPException: If Discord rejects or cannot complete the command
                 sync.
         """
-        if self.guild_id is None:
-            raise SettingsError("discord.guild_id is required")
-        cogs = [
-            "vsummary.cogs.misc.version",
-            "vsummary.cogs.misc.quota",
-            "vsummary.cogs.manualsummary.manualsummary",
-            "vsummary.cogs.summarizer.summarizer",
-            "vsummary.cogs.autosummary.autosummary",
-        ]
+        for extension in self.startup_extensions:
+            await self.load_extension(extension)
 
-        for cog in cogs:
-            await self.load_extension(cog)
-
-        guild = discord.Object(self.guild_id)
+        guild_id = self.policy.guild_id
+        if guild_id is None:
+            await self.tree.sync()
+            return
+        guild = discord.Object(guild_id)
         self.tree.copy_global_to(guild=guild)
         try:
             await self.tree.sync(guild=guild)
         except (discord.Forbidden, discord.NotFound) as exc:
             raise SettingsError(
-                f"could not register commands in server {self.guild_id}. Check "
+                f"could not register commands in server {guild_id}. Check "
                 "discord.guild_id and invite the bot there with the bot and "
                 "applications.commands scopes"
             ) from exc

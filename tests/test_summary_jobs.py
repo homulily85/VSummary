@@ -63,6 +63,18 @@ async def test_claim_queries_recover_missing_leases_and_isolate_job_types(
         assert {"lease_expires_at": {"$exists": False}} in active["$or"]
 
 
+@pytest.mark.parametrize("guild_ids", [None, [1, 2]])
+async def test_claims_can_be_limited_to_some_servers(service, monkeypatch, guild_ids):
+    collection = SimpleNamespace(find_one_and_update=AsyncMock(return_value=None))
+    monkeypatch.setattr(SummaryJob, "get_pymongo_collection", lambda: collection)
+
+    await service.claim_next_job(guild_ids=guild_ids)
+
+    for call in collection.find_one_and_update.await_args_list:
+        expected = None if guild_ids is None else {"$in": guild_ids}
+        assert call.args[0].get("guild_id") == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("renewal", [False, RuntimeError("database offline")])
 async def test_lost_lease_interrupts_processing(service, renewal, short_lease):
@@ -241,6 +253,7 @@ async def test_claim_skips_unreadable_jobs(monkeypatch, caplog):
     now = datetime.now(UTC)
     readable = {
         "_id": ObjectId(),
+        "guild_id": 789,
         "job_type": "manual",
         "video_id": "video",
         "operation": "topics",

@@ -2,12 +2,11 @@
 
 from datetime import UTC, datetime
 
-from pymongo.errors import DuplicateKeyError
-
 from vsummary.model.channel import AutoSummaryTopicPolicy
 from vsummary.util.holodex import DEFAULT_IGNORED_TOPICS
 
-DEFAULT_POLICY_EFFECTIVE_AT = datetime(1970, 1, 1, tzinfo=UTC)
+# Topics that every server ignores until it decides otherwise.
+_DEFAULT_TOPICS = {topic.casefold(): topic for topic in DEFAULT_IGNORED_TOPICS}
 
 
 def normalize_topic_id(topic_id: str) -> tuple[str, str]:
@@ -29,18 +28,20 @@ def normalize_topic_id(topic_id: str) -> tuple[str, str]:
 
 
 async def policy_ignores_video(
+    guild_id: int,
     topic_id: str | None,
     published_at: datetime,
 ) -> bool:
-    """Resolve a topic policy at the time a video was published.
+    """Resolve a server's topic policy at the time a video was published.
 
     Args:
+        guild_id: Discord server whose decisions apply.
         topic_id: Holodex topic ID, or ``None`` if unknown.
         published_at: Timezone-aware video publication time when a topic is supplied.
 
     Returns:
         Whether the last decision strictly before publication was to ignore the topic.
-            Return ``False`` when the topic or decision is absent.
+            Without one, built-in topics are ignored. Unknown topics never are.
 
     Raises:
         ValueError: If a supplied topic is blank or its publication time lacks a
@@ -54,16 +55,23 @@ async def policy_ignores_video(
     _, topic_key = normalize_topic_id(topic_id)
     policy = await (
         AutoSummaryTopicPolicy.find(
-            {"topic_key": topic_key, "effective_at": {"$lt": published_at}}
+            {
+                "guild_id": guild_id,
+                "topic_key": topic_key,
+                "effective_at": {"$lt": published_at},
+            }
         )
         .sort("-effective_at")
         .first_or_none()
     )
-    return policy.ignored if policy is not None else False
+    return policy.ignored if policy is not None else topic_key in _DEFAULT_TOPICS
 
 
-async def get_ignored_auto_summary_topics() -> list[str]:
-    """List topics whose most recent stored decision is to ignore them.
+async def get_ignored_auto_summary_topics(guild_id: int) -> list[str]:
+    """List the topics that a server currently ignores, including built-in ones.
+
+    Args:
+        guild_id: Discord server whose decisions apply.
 
     Returns:
         Display IDs sorted by display ID.
@@ -71,8 +79,9 @@ async def get_ignored_auto_summary_topics() -> list[str]:
     Raises:
         pymongo.errors.PyMongoError: If MongoDB cannot aggregate the policy history.
     """
-    topics = await AutoSummaryTopicPolicy.aggregate(
+    decisions = await AutoSummaryTopicPolicy.aggregate(
         [
+            {"$match": {"guild_id": guild_id}},
             {"$sort": {"topic_key": -1, "effective_at": -1}},
             {
                 "$group": {
@@ -81,45 +90,18 @@ async def get_ignored_auto_summary_topics() -> list[str]:
                     "ignored": {"$first": "$ignored"},
                 }
             },
-            # Filter after grouping so an older ignore cannot override an allow.
-            {"$match": {"ignored": True}},
-            {"$sort": {"topic_id": 1}},
-            {"$project": {"_id": 0, "topic_id": 1}},
         ]
     ).to_list()
-    return [topic["topic_id"] for topic in topics]
-
-
-async def ensure_default_auto_summary_topic_policies() -> None:
-    """Insert epoch-dated ignore decisions for built-in topics without a history.
-
-    Treat duplicate inserts from concurrent seeders as already applied.
-
-    Raises:
-        pymongo.errors.PyMongoError: If another MongoDB read or write error occurs.
-    """
-    default_topics = {
-        normalize_topic_id(topic_id)[1]: topic_id for topic_id in DEFAULT_IGNORED_TOPICS
-    }
-    existing = await AutoSummaryTopicPolicy.find(
-        {"topic_key": {"$in": list(default_topics)}}
-    ).to_list()
-    existing_keys = {policy.topic_key for policy in existing}
-    for topic_key, topic_id in default_topics.items():
-        if topic_key in existing_keys:
-            continue
-        try:
-            await AutoSummaryTopicPolicy(
-                topic_id=topic_id,
-                topic_key=topic_key,
-                ignored=True,
-                effective_at=DEFAULT_POLICY_EFFECTIVE_AT,
-            ).insert()
-        except DuplicateKeyError:
-            continue
+    topics = dict(_DEFAULT_TOPICS)
+    for decision in decisions:
+        topics.pop(decision["_id"], None)
+        if decision["ignored"]:
+            topics[decision["_id"]] = decision["topic_id"]
+    return sorted(topics.values())
 
 
 async def set_auto_summary_topic_policy(
+    guild_id: int,
     topic_id: str,
     *,
     ignored: bool,
@@ -128,13 +110,14 @@ async def set_auto_summary_topic_policy(
     """Append an allow or ignore decision when it changes the current state.
 
     Args:
+        guild_id: Discord server that made the decision.
         topic_id: Holodex topic ID to update.
         ignored: Whether to ignore the topic.
         effective_at: Timezone-aware activation time. Defaults to the current UTC time.
 
     Returns:
         Pair containing whether a record was inserted and the new or existing record.
-            The record is ``None`` when allowing a topic with no history.
+            The record is ``None`` when a topic with no history stays unchanged.
 
     Raises:
         ValueError: If the topic is blank or the activation time lacks a timezone.
@@ -146,15 +129,17 @@ async def set_auto_summary_topic_policy(
         raise ValueError("effective_at must be timezone-aware")
     effective_at = effective_at.astimezone(UTC)
     current = await (
-        AutoSummaryTopicPolicy.find({"topic_key": topic_key})
+        AutoSummaryTopicPolicy.find({"guild_id": guild_id, "topic_key": topic_key})
         .sort("-effective_at")
         .first_or_none()
     )
-    if (current is None and not ignored) or (
-        current is not None and current.ignored is ignored
-    ):
+    currently_ignored = (
+        current.ignored if current is not None else topic_key in _DEFAULT_TOPICS
+    )
+    if currently_ignored is ignored:
         return False, current
     policy = AutoSummaryTopicPolicy(
+        guild_id=guild_id,
         topic_id=display,
         topic_key=topic_key,
         ignored=ignored,

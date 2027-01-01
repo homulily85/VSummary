@@ -16,6 +16,7 @@ from notebooklm.types import (
 )
 
 from vsummary.bot import Bot
+from vsummary.settings import RuntimeConfig
 
 
 async def invoke_quota(get_usage):
@@ -28,7 +29,11 @@ async def invoke_quota(get_usage):
     calls.attach_mock(get_usage, "get_usage")
     calls.attach_mock(followup.send, "send")
 
-    async with Bot(notebook_client=notebook_client, holodex=holodex) as bot:
+    async with Bot(
+        notebook_client=notebook_client,
+        settings=RuntimeConfig(discord_guild_id=789),
+        holodex=holodex,
+    ) as bot:
         await bot.load_extension("vsummary.cogs.misc.quota")
         command = bot.tree.get_command("quota")
         assert command is not None

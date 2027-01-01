@@ -13,6 +13,7 @@ from summary_fakes import VIDEO_ID, VIDEO_REF, FakeNotebookClient, FakeVideoReco
 
 import vsummary.util.summarizer as summarizer_util
 from vsummary.model.video import Topic
+from vsummary.services.notebook_login import GenerationDeferred
 from vsummary.settings import RuntimeConfig
 from vsummary.util.summarizer import (
     InvalidSummaryResponse,
@@ -822,3 +823,44 @@ async def test_quota_midway_preserves_details_and_cached_results_bypass_quota():
     assert [item.detail for item in result] == ["First detail", "Second detail"]
     cached_client.settings.get_usage.assert_not_awaited()
     assert not cached_client.created
+
+
+def generate(name, client, before_notebook):
+    """Call one of the functions that read or fill the cache."""
+    arguments = (0,) if name == "get_topic_details" else ()
+    return getattr(summarizer_util, name)(
+        client, VIDEO_REF, *arguments, before_notebook=before_notebook
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["get_topic_list", "get_topic_details", "get_topic_details_all"]
+)
+async def test_hook_runs_only_before_work_that_is_not_cached(name):
+    client = FakeNotebookClient(answers=['[{"name": "Intro"}]', "Details"])
+
+    async def before():
+        # The shared account is checked first, and nothing has been created yet.
+        client.settings.get_usage.assert_awaited_once()
+        assert client.created == []
+
+    hook = AsyncMock(side_effect=before)
+    await generate(name, client, hook)
+    hook.assert_awaited_once_with()
+
+    cached_hook = AsyncMock()
+    await generate(name, FakeNotebookClient(), cached_hook)
+    cached_hook.assert_not_awaited()
+
+
+async def test_hook_can_defer_generation_before_a_notebook_exists():
+    error = GenerationDeferred("limit", datetime.now(UTC))
+    client = FakeNotebookClient()
+
+    with pytest.raises(GenerationDeferred) as caught:
+        await summarizer_util.NotebookLMSummaryService(client).summarize(
+            VIDEO_REF, before_notebook=AsyncMock(side_effect=error)
+        )
+
+    assert caught.value is error
+    assert client.created == []

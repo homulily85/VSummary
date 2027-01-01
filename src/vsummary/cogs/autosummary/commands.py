@@ -62,7 +62,7 @@ class AutosummaryCommands(commands.Cog):
         """
         try:
             changed, policy = await set_auto_summary_topic_policy(
-                topic_id, ignored=True
+                interaction.guild_id, topic_id, ignored=True
             )
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
@@ -102,7 +102,7 @@ class AutosummaryCommands(commands.Cog):
         """
         try:
             changed, policy = await set_auto_summary_topic_policy(
-                topic_id, ignored=False
+                interaction.guild_id, topic_id, ignored=False
             )
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
@@ -135,7 +135,7 @@ class AutosummaryCommands(commands.Cog):
             discord.InteractionResponded: If the interaction was already answered.
             pymongo.errors.PyMongoError: If policy history cannot be queried.
         """
-        ignored = await get_ignored_auto_summary_topics()
+        ignored = await get_ignored_auto_summary_topics(interaction.guild_id)
         if not ignored:
             await interaction.response.send_message(
                 "No topics are ignored for automatic summaries.", ephemeral=True
@@ -203,7 +203,7 @@ class AutosummaryCommands(commands.Cog):
             return
 
         existing = await FollowedChannel.find_one(
-            FollowedChannel.channel_id == channel_id
+            {"guild_id": interaction.guild_id, "channel_id": channel_id}
         )
         if existing:
             await send_limited(
@@ -215,6 +215,7 @@ class AutosummaryCommands(commands.Cog):
             return
         try:
             await FollowedChannel(
+                guild_id=interaction.guild_id,
                 channel_id=channel_id,
                 name=channel.name,
                 added_at=datetime.now(UTC),
@@ -258,7 +259,7 @@ class AutosummaryCommands(commands.Cog):
         """
         await interaction.response.defer(thinking=True, ephemeral=True)
         result = await FollowedChannel.find_one(
-            FollowedChannel.channel_id == channel_id
+            {"guild_id": interaction.guild_id, "channel_id": channel_id}
         )
         if result is None:
             await send_limited(
@@ -271,6 +272,7 @@ class AutosummaryCommands(commands.Cog):
         await result.delete()
         await SummaryJob.find(
             {
+                "guild_id": interaction.guild_id,
                 "job_type": "auto",
                 "channel_id": channel_id,
                 "status": {
@@ -301,7 +303,9 @@ class AutosummaryCommands(commands.Cog):
             pymongo.errors.PyMongoError: If the subscription list cannot be loaded.
         """
         await interaction.response.defer(thinking=True, ephemeral=True)
-        channels = await FollowedChannel.find().to_list()
+        channels = await FollowedChannel.find(
+            {"guild_id": interaction.guild_id}
+        ).to_list()
         if not channels:
             await send_limited(
                 self.bot,

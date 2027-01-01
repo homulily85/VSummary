@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from vsummary.model.channel import (
+    AutoSummaryTopicPolicy,
     DetailHeading,
     FollowedChannel,
     JobStatus,
@@ -31,7 +32,8 @@ def test_topic_detail_is_optional_but_name_is_required():
 def test_channel_requires_channel_id_name_and_added_at():
     fields = FollowedChannel.model_fields
     assert all(
-        fields[name].is_required() for name in ("channel_id", "name", "added_at")
+        fields[name].is_required()
+        for name in ("guild_id", "channel_id", "name", "added_at")
     )
 
 
@@ -95,6 +97,7 @@ def test_job_rejects_naive_datetimes():
 def validate(**values):
     # Validate without Beanie collection initialization (no database is needed).
     job = SummaryJob.model_construct()
+    values.setdefault("guild_id", 789)
     return SummaryJob.__pydantic_validator__.validate_python(values, self_instance=job)
 
 
@@ -143,8 +146,14 @@ def test_auto_job_requires_youtube_metadata():
         validate(**values, source="twitch")
 
 
+def test_records_require_a_server():
+    for model in (FollowedChannel, AutoSummaryTopicPolicy, SummaryJob):
+        assert model.model_fields["guild_id"].is_required()
+
+
 def test_auto_uniqueness_does_not_apply_to_manual_jobs():
     index = SummaryJob.Settings.indexes[0].document
+    assert list(index["key"]) == ["guild_id", "channel_id", "video_id"]
     assert index["unique"] is True
     assert index["partialFilterExpression"] == {"job_type": "auto"}
 

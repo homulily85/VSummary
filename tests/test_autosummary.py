@@ -14,7 +14,7 @@ from summary_fakes import (
     FakeSummaryJob,
     make_autosummary,
 )
-from workers import make_worker_bot
+from workers import FakeServerPolicy, make_worker_bot
 
 import vsummary.cogs.autosummary.commands as commands_module
 import vsummary.cogs.autosummary.polling as polling_module
@@ -26,6 +26,7 @@ from vsummary.model.channel import (
     JobStatus,
 )
 from vsummary.model.video import Topic
+from vsummary.services.summary_jobs import SummaryJobService
 from vsummary.settings import RuntimeConfig, Settings
 from vsummary.util.holodex import (
     ChannelNotFoundError,
@@ -61,8 +62,9 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
         )
     ]
     assert [
-        (record.channel_id, record.name) for record in FakeFollowedChannel.records
-    ] == [("UC123", "Test Channel")]
+        (record.guild_id, record.channel_id, record.name)
+        for record in FakeFollowedChannel.records
+    ] == [(789, "UC123", "Test Channel")]
 
     duplicate_interaction = FakeInteraction()
     FakeFollowedChannel.find_one_result = FakeFollowedChannel("UC123", "Test Channel")
@@ -123,6 +125,7 @@ async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_mis
     assert followed.deleted is True
     assert FakeSummaryJob.deleted_queries == [
         {
+            "guild_id": 789,
             "job_type": "auto",
             "channel_id": "UC123",
             "status": {"$in": ["queued", "ready_to_deliver"]},
@@ -167,6 +170,7 @@ async def test_autosummary_list_channels_handles_empty_and_populated_storage():
     FakeFollowedChannel.records = [
         FakeFollowedChannel("UC1", "First"),
         FakeFollowedChannel("UC2", "Second"),
+        FakeFollowedChannel("UC3", "Elsewhere", guild_id=111),
     ]
     populated_interaction = FakeInteraction()
 
@@ -202,7 +206,7 @@ async def test_autosummary_list_channels_splits_messages_at_discord_limit():
 
 
 @pytest.mark.asyncio
-async def test_autosummary_poll_and_process_loops_delegate_each_due_item():
+async def test_autosummary_poll_and_process_loops_delegate_each_due_item(monkeypatch):
     poller = HolodexPoller(make_worker_bot())
     channel = FakeFollowedChannel("UC1", "First")
     FakeFollowedChannel.records = [channel]
@@ -229,6 +233,9 @@ async def test_autosummary_poll_and_process_loops_delegate_each_due_item():
         next_attempt_at=datetime.now(UTC),
     )
     FakeSummaryJob.records = [due_item]
+    monkeypatch.setattr(
+        SummaryJobService, "servers_with_due_jobs", AsyncMock(return_value=[789])
+    )
     worker._claim_next_job = AsyncMock(side_effect=[due_item, None])
     worker._process_pending_video = AsyncMock()
     worker._get_auto_summary_channel = AsyncMock(return_value=object())
@@ -429,7 +436,7 @@ async def test_addignoredtopic_does_not_require_manage_guild_permission(monkeypa
 
     await AutosummaryCommands.addignoredtopic.callback(cog, interaction, "shorts")
 
-    setter.assert_awaited_once_with("shorts", ignored=True)
+    setter.assert_awaited_once_with(123, "shorts", ignored=True)
     assert interaction.response.sent == (
         "Topic `shorts` will be ignored for videos published after <t:1790078400:F>."
     )
@@ -562,19 +569,52 @@ async def test_autosummary_retries_then_marks_video_failed_and_posts_failure(
 
 
 @pytest.mark.asyncio
-async def test_autosummary_channel_lookup_skips_missing_or_invalid_configuration(
-    monkeypatch,
-):
-    cog = make_autosummary(make_worker_bot(get_channel=lambda _: None))
+@pytest.mark.parametrize("channel_id", [None, 123])
+async def test_autosummary_channel_lookup_skips_unset_or_missing_channel(channel_id):
+    policy = FakeServerPolicy({789: channel_id})
+    cog = make_autosummary(make_worker_bot(get_channel=lambda _: None, policy=policy))
 
-    monkeypatch.delenv("AUTO_SUMMARY_CHANNEL_ID", raising=False)
-    assert await cog._get_auto_summary_channel() is None
+    assert await cog._get_auto_summary_channel(789) is None
 
-    monkeypatch.setenv("AUTO_SUMMARY_CHANNEL_ID", "not-an-integer")
-    assert await cog._get_auto_summary_channel() is None
 
-    cog.settings = RuntimeConfig(auto_summary_channel_id=123)
-    assert await cog._get_auto_summary_channel() is None
+@pytest.mark.asyncio
+async def test_channel_followed_by_several_servers_is_read_once():
+    now = datetime.now(UTC)
+    early = FakeFollowedChannel("UC1", "Channel", now - timedelta(days=9), guild_id=1)
+    late = FakeFollowedChannel("UC1", "Channel", now - timedelta(days=1), guild_id=2)
+    left = FakeFollowedChannel("UC1", "Channel", now - timedelta(days=90), guild_id=3)
+    FakeFollowedChannel.records = [late, early, left]
+    poller = HolodexPoller(make_worker_bot(policy=FakeServerPolicy({1: None, 2: None})))
+    old = HolodexVideo("old", "Old", None, now - timedelta(days=2), "Channel")
+    new = HolodexVideo("new", "New", None, now, "Channel")
+    fetch = poller.holodex.fetch_channel_videos_since = AsyncMock(
+        return_value=[new, old]
+    )
+
+    await poller.check_new_videos()
+
+    fetch.assert_awaited_once_with("UC1", early.added_at, page_size=50)
+    queued = {(job.guild_id, job.video_id) for job in FakeSummaryJob.records}
+    assert queued == {(1, "old"), (1, "new"), (2, "new")}
+    assert early.last_polled_at and late.last_polled_at
+    assert left.last_polled_at is None
+
+
+@pytest.mark.asyncio
+async def test_one_server_failing_to_queue_does_not_affect_the_others(caplog):
+    first = FakeFollowedChannel("UC1", "Channel", guild_id=1)
+    second = FakeFollowedChannel("UC1", "Channel", guild_id=2)
+    FakeFollowedChannel.records = [first, second]
+    poller = HolodexPoller(make_worker_bot(policy=FakeServerPolicy({1: None, 2: None})))
+    video = HolodexVideo("video", "Title", None, datetime.now(UTC), "Channel")
+    poller.holodex.fetch_channel_videos_since = AsyncMock(return_value=[video])
+    poller._enqueue_new_video = AsyncMock(side_effect=[AutoReconnect("offline"), None])
+
+    await poller.check_new_videos()
+
+    assert first.last_polled_at is None
+    assert second.last_polled_at is not None
+    assert "Failed to queue videos of channel UC1 for server 1" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -587,7 +627,7 @@ async def test_listignoredtopics_uses_current_ignored_topics(monkeypatch, topics
 
     await AutosummaryCommands.listignoredtopics.callback(cog, interaction)
 
-    get_topics.assert_awaited_once_with()
+    get_topics.assert_awaited_once_with(789)
     assert interaction.response.sent == (
         "Ignored auto-summary topics:\n- `Art`\n- `shorts`"
         if topics
