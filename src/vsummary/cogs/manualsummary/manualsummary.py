@@ -145,6 +145,7 @@ class ManualSummary(commands.Cog):
     async def enqueue(
         self,
         *,
+        guild_id: int,
         ref: VideoRef,
         operation: ManualSummaryOperation,
         channel_id: int,
@@ -157,6 +158,7 @@ class ManualSummary(commands.Cog):
         Generic URLs are inspected before any job is saved.
 
         Args:
+            guild_id: Discord server where the summary was requested.
             ref: Normalized source reference, including the URL for generic media.
             operation: Topics, one topic detail, or all topic details.
             channel_id: Discord channel where the worker will deliver the result.
@@ -181,6 +183,7 @@ class ManualSummary(commands.Cog):
             else await self._load_metadata(ref)
         )
         job = SummaryJob(
+            guild_id=guild_id,
             job_type="manual",
             source=ref.source,
             video_id=ref.video_id,

@@ -9,9 +9,6 @@ from discord.ext import commands, tasks
 from vsummary.cogs.autosummary.commands import AutosummaryCommands
 from vsummary.cogs.autosummary.polling import POLL_INTERVAL, HolodexPoller
 from vsummary.cogs.autosummary.worker import AutoSummaryWorker
-from vsummary.util.auto_summary_topics import (
-    ensure_default_auto_summary_topic_policies,
-)
 
 if TYPE_CHECKING:
     from vsummary.bot import Bot
@@ -57,14 +54,6 @@ class Autosummary(commands.Cog):
         self._cancel_loops()
         await self.worker.jobs.release_claims()
 
-    async def cog_load(self):
-        """Seed the built-in topic policies when Discord loads the cog.
-
-        Raises:
-            pymongo.errors.PyMongoError: If MongoDB cannot load or insert the policies.
-        """
-        await ensure_default_auto_summary_topic_policies()
-
     @tasks.loop(minutes=POLL_INTERVAL / timedelta(minutes=1))
     async def poll_loop(self):
         """Scan followed channels, then start the worker unless it is still running.
@@ -106,7 +95,6 @@ async def setup(bot):
 
     Raises:
         discord.ClientException: If a cog is already registered.
-        pymongo.errors.PyMongoError: If MongoDB cannot load or seed topic policies.
     """
     await bot.add_cog(AutosummaryCommands(bot))
     await bot.add_cog(Autosummary(bot))

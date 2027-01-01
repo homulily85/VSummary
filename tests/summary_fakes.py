@@ -19,6 +19,7 @@ from vsummary.util.summarizer import (
 from vsummary.util.video import VideoRef
 
 VIDEO_ID = "dQw4w9WgXcQ"
+GUILD_ID = 789
 
 
 VIDEO_REF = VideoRef(source="youtube", video_id=VIDEO_ID)
@@ -129,7 +130,9 @@ class FakeSummaryJob:
         retry_count=0,
         job_type="auto",
         status=JobStatus.QUEUED,
+        guild_id=GUILD_ID,
     ):
+        self.guild_id = guild_id
         self.video_id = video_id
         self.channel_id = channel_id
         self.channel_name = channel_name
@@ -186,7 +189,8 @@ class FakeFollowedChannel:
     records: ClassVar[list] = []
     find_one_result: ClassVar[object | None] = None
 
-    def __init__(self, channel_id, name, added_at=None):
+    def __init__(self, channel_id, name, added_at=None, *, guild_id=GUILD_ID):
+        self.guild_id = guild_id
         self.channel_id = channel_id
         self.name = name
         self.added_at = added_at or datetime.min.replace(tzinfo=UTC)
@@ -198,12 +202,16 @@ class FakeFollowedChannel:
         return cls.find_one_result
 
     @classmethod
-    def find(cls, *args):
-        return SimpleNamespace(to_list=lambda: cls._to_list())
+    def find(cls, query=None):
+        return SimpleNamespace(to_list=lambda: cls._to_list(query or {}))
 
     @classmethod
-    async def _to_list(cls):
-        return list(cls.records)
+    async def _to_list(cls, query):
+        return [
+            record
+            for record in cls.records
+            if all(getattr(record, key) == value for key, value in query.items())
+        ]
 
     async def save(self):
         self.records.append(self)
@@ -213,6 +221,21 @@ class FakeFollowedChannel:
 
     async def record_poll(self, polled_at):
         self.last_polled_at = polled_at
+
+
+def auto_job(guild_id=GUILD_ID):
+    """Build a valid automatic job that is due now. Needs initialized models."""
+    now = datetime.now(UTC).replace(microsecond=0)
+    return SummaryJob(
+        guild_id=guild_id,
+        job_type="auto",
+        video_id="video",
+        channel_id="UC1",
+        channel_name="Name",
+        title="Title",
+        available_at=now,
+        next_attempt_at=now,
+    )
 
 
 def make_autosummary(bot=None):
@@ -236,6 +259,7 @@ def make_manual_summary(bot):
 
 def make_manual_detail_job(topic_index=0):
     return SummaryJob.model_construct(
+        guild_id=GUILD_ID,
         job_type="manual",
         claimed_by="worker",
         source="youtube",

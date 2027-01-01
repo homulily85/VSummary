@@ -61,8 +61,9 @@ async def test_autosummary_add_channel_handles_success_duplicate_and_api_errors(
         )
     ]
     assert [
-        (record.channel_id, record.name) for record in FakeFollowedChannel.records
-    ] == [("UC123", "Test Channel")]
+        (record.guild_id, record.channel_id, record.name)
+        for record in FakeFollowedChannel.records
+    ] == [(789, "UC123", "Test Channel")]
 
     duplicate_interaction = FakeInteraction()
     FakeFollowedChannel.find_one_result = FakeFollowedChannel("UC123", "Test Channel")
@@ -123,6 +124,7 @@ async def test_autosummary_remove_channel_deletes_pending_videos_and_handles_mis
     assert followed.deleted is True
     assert FakeSummaryJob.deleted_queries == [
         {
+            "guild_id": 789,
             "job_type": "auto",
             "channel_id": "UC123",
             "status": {"$in": ["queued", "ready_to_deliver"]},
@@ -167,6 +169,7 @@ async def test_autosummary_list_channels_handles_empty_and_populated_storage():
     FakeFollowedChannel.records = [
         FakeFollowedChannel("UC1", "First"),
         FakeFollowedChannel("UC2", "Second"),
+        FakeFollowedChannel("UC3", "Elsewhere", guild_id=111),
     ]
     populated_interaction = FakeInteraction()
 
@@ -429,7 +432,7 @@ async def test_addignoredtopic_does_not_require_manage_guild_permission(monkeypa
 
     await AutosummaryCommands.addignoredtopic.callback(cog, interaction, "shorts")
 
-    setter.assert_awaited_once_with("shorts", ignored=True)
+    setter.assert_awaited_once_with(123, "shorts", ignored=True)
     assert interaction.response.sent == (
         "Topic `shorts` will be ignored for videos published after <t:1790078400:F>."
     )
@@ -587,7 +590,7 @@ async def test_listignoredtopics_uses_current_ignored_topics(monkeypatch, topics
 
     await AutosummaryCommands.listignoredtopics.callback(cog, interaction)
 
-    get_topics.assert_awaited_once_with()
+    get_topics.assert_awaited_once_with(789)
     assert interaction.response.sent == (
         "Ignored auto-summary topics:\n- `Art`\n- `shorts`"
         if topics

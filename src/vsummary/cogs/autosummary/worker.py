@@ -183,7 +183,7 @@ class AutoSummaryWorker:
         """
         topic_id = await self._refresh_video_topic(job)
         if topic_id is None or not await policy_ignores_video(
-            topic_id, job.available_at
+            job.guild_id, topic_id, job.available_at
         ):
             return True
         job.status = JobStatus.CANCELLED

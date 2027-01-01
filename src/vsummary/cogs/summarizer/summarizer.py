@@ -224,6 +224,7 @@ class Summarizer(commands.Cog):
             # Check first, because the worker may start this job before the reply.
             busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
             await self.bot.get_cog("ManualSummary").enqueue(
+                guild_id=interaction.guild_id,
                 ref=ref,
                 operation=ManualSummaryOperation.TOPICS,
                 channel_id=interaction.channel_id,
@@ -284,6 +285,7 @@ class Summarizer(commands.Cog):
             # Check first, because the worker may start this job before the reply.
             busy = (ref.source, ref.video_id) in self.bot.video_work.busy_videos()
             await self.bot.get_cog("ManualSummary").enqueue(
+                guild_id=interaction.guild_id,
                 ref=ref,
                 operation=operation,
                 topic_index=None if topic_index is None else topic_index - 1,
@@ -354,9 +356,8 @@ class Summarizer(commands.Cog):
         name="canceljob", description="Cancel a summary job before delivery starts."
     )
     @app_commands.describe(job_id="The job ID shown in /queue.")
-    @app_commands.default_permissions(manage_guild=True)
     async def canceljob(self, interaction: discord.Interaction, job_id: str):
-        """Cancel one queued, generating, or ready-to-deliver summary job."""
+        """Cancel one of this server's jobs before its delivery starts."""
         await interaction.response.defer(thinking=True, ephemeral=True)
         job_id = job_id.strip()
         if not ObjectId.is_valid(job_id):
@@ -372,7 +373,11 @@ class Summarizer(commands.Cog):
         try:
             # Revoke any worker lease so it cannot renew or overwrite cancellation.
             result = await SummaryJob.get_pymongo_collection().update_one(
-                {"_id": object_id, "status": {"$in": _CANCELLABLE_JOB_STATUSES}},
+                {
+                    "_id": object_id,
+                    "guild_id": interaction.guild_id,
+                    "status": {"$in": _CANCELLABLE_JOB_STATUSES},
+                },
                 {
                     "$set": {
                         "status": JobStatus.CANCELLED.value,
@@ -397,7 +402,7 @@ class Summarizer(commands.Cog):
 
     @app_commands.command(name="queue", description="List videos awaiting a summary.")
     async def queue(self, interaction: discord.Interaction):
-        """Report active automatic and manual jobs in next-attempt order.
+        """Report this server's active jobs in next-attempt order.
 
         Show each job's ID, title or video ID, source URL, status, and next-attempt
         time. Discord renders timestamps in each viewer's timezone. Split long
@@ -413,7 +418,10 @@ class Summarizer(commands.Cog):
             UnsupportedVideoSource: If a stored job cannot be turned into a media URL.
         """
         await interaction.response.defer(thinking=True, ephemeral=True)
-        query = {"status": {"$in": _ACTIVE_JOB_STATUSES}}
+        query = {
+            "guild_id": interaction.guild_id,
+            "status": {"$in": _ACTIVE_JOB_STATUSES},
+        }
         jobs = await SummaryJob.find(query).to_list()
         if not jobs:
             await send_limited(

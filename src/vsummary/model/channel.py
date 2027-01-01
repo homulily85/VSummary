@@ -32,15 +32,17 @@ class ManualSummaryOperation(str, Enum):
 
 
 class FollowedChannel(Document):
-    """Store a Holodex channel followed for automatic summaries.
+    """Store a Holodex channel that one server follows for automatic summaries.
 
     Attributes:
-        channel_id: Unique Holodex/YouTube channel identifier.
+        guild_id: Discord server that follows the channel.
+        channel_id: Holodex/YouTube channel identifier.
         name: Display name captured when the channel was followed.
         added_at: UTC subscription time. Earlier streams are never summarized.
         last_polled_at: UTC start of the last successful poll, or ``None`` before one.
     """
 
+    guild_id: int
     channel_id: str
     name: str
     added_at: datetime
@@ -81,22 +83,30 @@ class FollowedChannel(Document):
         self.last_polled_at = polled_at
 
     class Settings:
-        """Configure the collection name and unique channel index."""
+        """Configure the collection name and one subscription per server and channel."""
 
         name = "FollowedChannel"
-        indexes: ClassVar[list] = [IndexModel([("channel_id", 1)], unique=True)]
+        indexes: ClassVar[list] = [
+            IndexModel(
+                [("guild_id", 1), ("channel_id", 1)],
+                unique=True,
+                name="guild_channel_unique",
+            )
+        ]
 
 
 class AutoSummaryTopicPolicy(Document):
-    """Record a historical decision to allow or ignore a Holodex topic.
+    """Record a server's decision to allow or ignore a Holodex topic.
 
     Attributes:
+        guild_id: Discord server that made the decision.
         topic_id: Trimmed topic ID used for display.
         topic_key: Case-folded lookup key shared by all decisions for this topic.
         ignored: Whether to skip automatic summaries under this decision.
         effective_at: UTC activation time compared with the video's publication time.
     """
 
+    guild_id: int
     topic_id: str
     topic_key: str
     ignored: bool
@@ -140,11 +150,15 @@ class AutoSummaryTopicPolicy(Document):
         return value.astimezone(UTC)
 
     class Settings:
-        """Index decisions by topic key and activation time, with one record per pair."""
+        """Index decisions by server, topic key, and activation time, one for each."""
 
         name = "AutoSummaryTopicPolicy"
         indexes: ClassVar[list] = [
-            IndexModel([("topic_key", 1), ("effective_at", 1)], unique=True)
+            IndexModel(
+                [("guild_id", 1), ("topic_key", 1), ("effective_at", 1)],
+                unique=True,
+                name="guild_topic_effective_unique",
+            )
         ]
 
 
@@ -171,6 +185,7 @@ class SummaryJob(Document):
     recorded position after a send failure.
 
     Attributes:
+        guild_id: Discord server that the job belongs to.
         job_type: Worker category, either ``auto`` or ``manual``.
         source: Media source key, defaulting to YouTube.
         video_id: Source-local video identifier or URL-derived generic media key.
@@ -205,6 +220,7 @@ class SummaryJob(Document):
             posted. Discord gives the thread the same ID.
     """
 
+    guild_id: int
     job_type: Literal["auto", "manual"]
     source: str = "youtube"
     video_id: str
@@ -296,16 +312,17 @@ class SummaryJob(Document):
         return self
 
     class Settings:
-        """Configure job uniqueness, due-job lookups, and lease-expiration indexes."""
+        """Configure job uniqueness, queue and due-job lookups, and lease expiration."""
 
         name = "SummaryJob"
         indexes: ClassVar[list] = [
             IndexModel(
-                [("channel_id", 1), ("video_id", 1)],
+                [("guild_id", 1), ("channel_id", 1), ("video_id", 1)],
                 unique=True,
-                name="auto_channel_video_unique",
+                name="auto_guild_channel_video_unique",
                 partialFilterExpression={"job_type": "auto"},
             ),
+            [("guild_id", 1), ("status", 1)],
             [("job_type", 1), ("status", 1), ("next_attempt_at", 1)],
             [("lease_expires_at", 1)],
         ]

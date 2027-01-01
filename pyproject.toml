@@ -33,6 +33,7 @@ dev = [
 
 [project.scripts]
 vsummary = "vsummary.main:main"
+vsummary-migrate = "vsummary.migrate:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

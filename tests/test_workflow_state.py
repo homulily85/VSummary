@@ -49,6 +49,7 @@ async def test_auto_jobs_wait_until_destination_can_be_resolved(channel_id):
 
 
 class FakeJob:
+    guild_id = 789
     source = "youtube"
     source_url = None
     detail_headings = ()
@@ -324,6 +325,7 @@ async def test_delivery_failure_keeps_persisted_summary_and_does_not_regenerate(
 @pytest.mark.asyncio
 async def test_claim_next_job_uses_current_beanie_collection_api(monkeypatch):
     record = {
+        "guild_id": 789,
         "job_type": "auto",
         "video_id": "video",
         "channel_id": "channel",
@@ -356,6 +358,7 @@ async def test_claim_next_job_uses_current_beanie_collection_api(monkeypatch):
 async def test_claim_next_job_reclaims_an_expired_delivery_lease(monkeypatch):
     now = datetime.now(UTC)
     record = {
+        "guild_id": 789,
         "job_type": "auto",
         "video_id": "video",
         "channel_id": "channel",

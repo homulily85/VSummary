@@ -154,6 +154,7 @@ class HolodexPoller:
             pymongo.errors.PyMongoError: If a policy read or job read or write fails.
         """
         if video.topic_id is not None and await policy_ignores_video(
+            channel.guild_id,
             video.topic_id,
             video.available_at,
         ):
@@ -171,6 +172,7 @@ class HolodexPoller:
 
         existing = await SummaryJob.find_one(
             {
+                "guild_id": channel.guild_id,
                 "job_type": "auto",
                 "channel_id": channel.channel_id,
                 "video_id": video.video_id,
@@ -185,6 +187,7 @@ class HolodexPoller:
             + timedelta(seconds=video.duration + self.config.transcript_delay_seconds),
         )
         job = SummaryJob(
+            guild_id=channel.guild_id,
             job_type="auto",
             video_id=video.video_id,
             channel_id=channel.channel_id,

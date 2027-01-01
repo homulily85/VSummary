@@ -506,6 +506,7 @@ async def test_enqueue_stores_video_metadata(monkeypatch):
     )
 
     await cog.enqueue(
+        guild_id=789,
         ref=manualsummary_module.VideoRef(source="youtube", video_id="dQw4w9WgXcQ"),
         operation=ManualSummaryOperation.DETAIL_ONE,
         channel_id=123,
@@ -535,6 +536,7 @@ async def test_enqueue_checks_generic_media_and_persists_url(monkeypatch):
     cog = make_manual_worker()
 
     await cog.enqueue(
+        guild_id=789,
         ref=ref,
         operation=ManualSummaryOperation.TOPICS,
         channel_id=123,

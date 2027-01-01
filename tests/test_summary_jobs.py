@@ -241,6 +241,7 @@ async def test_claim_skips_unreadable_jobs(monkeypatch, caplog):
     now = datetime.now(UTC)
     readable = {
         "_id": ObjectId(),
+        "guild_id": 789,
         "job_type": "manual",
         "video_id": "video",
         "operation": "topics",

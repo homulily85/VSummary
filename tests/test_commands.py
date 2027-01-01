@@ -354,6 +354,7 @@ async def test_topics_command_queues_youtube_topics_without_a_picker():
         ),
     ]
     manual_summary.enqueue.assert_awaited_once_with(
+        guild_id=789,
         ref=VIDEO_REF,
         operation=ManualSummaryOperation.TOPICS,
         channel_id=123,
@@ -462,6 +463,7 @@ async def test_topics_command_resolves_an_archived_x_space_before_enqueueing(
         ("X Space topics are queued and will be posted here.", {"ephemeral": True}),
     ]
     manual_summary.enqueue.assert_awaited_once_with(
+        guild_id=789,
         ref=x_space_ref,
         operation=ManualSummaryOperation.TOPICS,
         channel_id=123,
@@ -587,7 +589,8 @@ async def test_queue_lists_active_auto_and_manual_jobs_in_processing_order(monke
         )
     ]
     assert auto_jobs.query == {
-        "status": {"$in": ["queued", "generating", "ready_to_deliver", "delivering"]}
+        "guild_id": 789,
+        "status": {"$in": ["queued", "generating", "ready_to_deliver", "delivering"]},
     }
     assert not hasattr(summarizer_module, "get_topic_list")
 
@@ -600,16 +603,19 @@ async def test_canceljob_cancels_one_pending_job(monkeypatch, job_type, status):
     job_id = ObjectId()
     job = {
         "_id": job_id,
+        "guild_id": 789,
         "job_type": job_type,
         "status": status.value,
         "claimed_by": None if status == JobStatus.QUEUED else "worker",
     }
     other_job = {**job, "_id": ObjectId()}
+    foreign_job = {**job, "_id": ObjectId(), "guild_id": 111}
 
     async def update_one(query, update):
-        for record in (job, other_job):
+        for record in (job, other_job, foreign_job):
             if (
                 record["_id"] == query["_id"]
+                and record["guild_id"] == query["guild_id"]
                 and record["status"] in query["status"]["$in"]
             ):
                 record.update(update["$set"])
@@ -626,6 +632,7 @@ async def test_canceljob_cancels_one_pending_job(monkeypatch, job_type, status):
     collection.update_one.assert_awaited_once_with(
         {
             "_id": job_id,
+            "guild_id": 789,
             "status": {"$in": ["queued", "generating", "ready_to_deliver"]},
         },
         {
@@ -645,12 +652,14 @@ async def test_canceljob_cancels_one_pending_job(monkeypatch, job_type, status):
         (f"Cancelled job `{job_id}`.", {"ephemeral": True})
     ]
 
-    retry = FakeInteraction()
-    await Summarizer.canceljob.callback(cog, retry, str(job_id))
+    for finished_or_foreign in (job_id, foreign_job["_id"]):
+        retry = FakeInteraction()
+        await Summarizer.canceljob.callback(cog, retry, str(finished_or_foreign))
 
-    assert retry.followup.messages == [
-        ("That job is no longer pending.", {"ephemeral": True})
-    ]
+        assert retry.followup.messages == [
+            ("That job is no longer pending.", {"ephemeral": True})
+        ]
+    assert foreign_job["status"] == status.value
 
 
 async def test_canceljob_rejects_invalid_id_before_touching_mongodb(monkeypatch):
@@ -726,6 +735,7 @@ async def test_detail_command_queues_youtube_summary_for_durable_delivery():
         ),
     ]
     manual_summary.enqueue.assert_awaited_once_with(
+        guild_id=789,
         ref=VIDEO_REF,
         operation=ManualSummaryOperation.DETAIL_ALL,
         topic_index=None,
@@ -744,6 +754,7 @@ async def test_detail_command_queues_youtube_summary_for_durable_delivery():
         ),
     ]
     assert manual_summary.enqueue.await_args_list[-1].kwargs == {
+        "guild_id": 789,
         "ref": VIDEO_REF,
         "operation": ManualSummaryOperation.DETAIL_ONE,
         "topic_index": 1,
@@ -844,7 +855,6 @@ def test_management_commands_default_to_server_managers():
         "addignoredtopic",
         "removeignoredtopic",
         "deletecache",
-        "canceljob",
     }
     commands = [
         *AutosummaryCommands.__cog_app_commands__,
